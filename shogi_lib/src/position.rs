@@ -266,6 +266,28 @@ impl Position {
         self.state().attack_info.checkable(pk, sq)
     }
 
+    /// Make a hypothetical pass for search. This is never a legal game move.
+    pub fn do_null_move(&mut self) {
+        debug_assert!(!self.in_check());
+        self.inner.side = self.inner.side.flip();
+        self.inner.ply += 1;
+        let (board, hand) = self.state().keys;
+        self.states.push(State {
+            keys: (board ^ Key::COLOR, hand),
+            captured: None,
+            last_moved_piece: None,
+            last_move: None,
+            attack_info: AttackInfo::new(AttackInfo::calculate_checkers(&self.inner), &self.inner),
+        });
+    }
+
+    pub fn undo_null_move(&mut self) {
+        debug_assert!(self.states.len() > 1 && self.last_move().is_none());
+        self.states.pop();
+        self.inner.side = self.inner.side.flip();
+        self.inner.ply -= 1;
+    }
+
     pub fn switch_turn(&mut self) {
         self.inner.side = self.inner.side.flip();
         let state = self.states.last_mut().expect("empty states");
@@ -672,6 +694,37 @@ mod tests {
     }
 
     #[allow(clippy::bool_assert_comparison)]
+    #[test]
+    fn null_move_rebuilds_attack_state_and_restores_the_original_position() {
+        let mut pos = Position::default();
+        let first = pos.legal_moves()[0];
+        pos.do_move(first);
+        let sfen = pos.to_sfen_owned();
+        let key = pos.key();
+        let legal = pos.legal_moves();
+        pos.do_null_move();
+
+        let refreshed = Position::new(
+            shogi_core::PartialPosition::from_usi(&format!("sfen {}", pos.to_sfen_owned()))
+                .unwrap(),
+        );
+        assert_eq!(pos.last_move(), None);
+        assert_eq!(pos.in_check(), refreshed.in_check());
+        assert_eq!(pos.legal_moves(), refreshed.legal_moves());
+        for mv in pos.legal_moves() {
+            assert_eq!(pos.is_check_move(mv), refreshed.is_check_move(mv));
+        }
+        let child = pos.legal_moves()[0];
+        pos.do_move(child);
+        pos.undo_move(child);
+        pos.undo_null_move();
+
+        assert_eq!(pos.to_sfen_owned(), sfen);
+        assert_eq!(pos.key(), key);
+        assert_eq!(pos.last_move(), Some(first));
+        assert_eq!(pos.legal_moves(), legal);
+    }
+
     #[test]
     fn is_check_move() {
         // P1 *  *  *  *  *  * -FU * -OU

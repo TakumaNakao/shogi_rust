@@ -97,6 +97,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let mut best_move = sorted_moves.first().map(|&(mv, _)| mv);
         let mut previous_eval = None;
 
+        let root_in_check = position.in_check();
         for depth in 1..=max_depth {
             if let Some(previous_best) = best_move {
                 if let Some(pos) = sorted_moves.iter().position(|&(m, _)| m == previous_best) {
@@ -118,12 +119,16 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let aspiration_beta = beta;
             let mut search_interrupted = false;
 
-            for &(mv, _) in &sorted_moves {
+            for (index, &(mv, _)) in sorted_moves.iter().enumerate() {
                 if self.is_time_up() {
                     search_interrupted = true;
                     break;
                 }
 
+                let quiet = !root_in_check
+                    && !matches!(mv, Move::Normal { promote: true, .. })
+                    && position.piece_at(mv.to()).is_none()
+                    && !position.is_check_move(mv);
                 let moved_by = position.side_to_move();
                 self.make_move(position, mv);
                 self.sennichite_detector
@@ -131,12 +136,33 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 let eval_result = if let Some(score) = self.sennichite_score(position) {
                     Some((score, Vec::new()))
                 } else if current_best_move_for_depth.is_some() && alpha.is_finite() {
-                    match self.search_root_child(position, depth - 1, -alpha - 1.0, -alpha) {
-                        Some((score, _)) if -score > alpha => {
-                            self.search_root_child(position, depth - 1, -beta, -alpha)
+                    let reduction = if self.selective_search
+                        && quiet
+                        && depth >= 4
+                        && index >= 6
+                        && alpha.abs() < SELECTIVE_SCORE_LIMIT
+                    {
+                        if depth >= 6 && index >= 16 {
+                            2
+                        } else {
+                            1
                         }
-                        narrow_result => narrow_result,
+                    } else {
+                        0
+                    };
+                    let mut result = self.search_root_child(
+                        position,
+                        depth - 1 - reduction,
+                        -alpha - 1.0,
+                        -alpha,
+                    );
+                    if reduction > 0 && result.as_ref().is_some_and(|(score, _)| -*score > alpha) {
+                        result = self.search_root_child(position, depth - 1, -alpha - 1.0, -alpha);
                     }
+                    if result.as_ref().is_some_and(|(score, _)| -*score > alpha) {
+                        result = self.search_root_child(position, depth - 1, -beta, -alpha);
+                    }
+                    result
                 } else {
                     self.search_root_child(position, depth - 1, -beta, -alpha)
                 };

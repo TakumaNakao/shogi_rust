@@ -115,6 +115,11 @@ impl EngineEvaluator {
 }
 
 impl Evaluator for EngineEvaluator {
+    #[cfg(feature = "halfkp64")]
+    fn prefers_selective_search(&self) -> bool {
+        matches!(self, Self::HalfKpTactical(_))
+    }
+
     fn evaluate(&self, position: &Position) -> f32 {
         match self {
             Self::Sparse(evaluator) => evaluator.evaluate(position),

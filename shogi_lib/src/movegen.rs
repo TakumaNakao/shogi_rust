@@ -45,6 +45,37 @@ impl Position {
         (av, generated)
     }
 
+    /// Generate captures and checks directly outside check. Restrict checking
+    /// drops to their reverse attack masks before applying drop legality.
+    pub fn legal_tactical_moves_with_drop_checks(
+        &self,
+        include_checking_drops: bool,
+    ) -> (ArrayVec<Move, MAX_LEGAL_MOVES>, usize) {
+        let side = self.side_to_move();
+        let occupied = self.occupied_bitboard();
+        let Some(king) = self.king_position(side.flip()).filter(|&king| {
+            !self.in_check() && self.attackers_to(side, king, &occupied).is_empty()
+        }) else {
+            let (mut moves, count) = self.legal_quiescence_moves_with_generated_count();
+            if !include_checking_drops && !self.in_check() {
+                moves.retain(|m| m.from().is_some());
+            }
+            return (moves, count);
+        };
+        let mut moves = ArrayVec::new();
+        self.generate_board_moves(&mut moves, &!self.player_bitboard(side));
+        let generated_board_moves = moves.len();
+        moves.retain(|m| {
+            (self.piece_at(m.to()).is_some() || self.is_check_move(*m)) && self.is_legal(*m)
+        });
+        let legal_board_moves = moves.len();
+        if include_checking_drops {
+            self.generate_filtered_drops(&mut moves, &!occupied, Some((king, occupied)));
+        }
+        let generated = generated_board_moves + moves.len() - legal_board_moves;
+        (moves, generated)
+    }
+
     pub fn legal_capture_moves_with_generated_count(
         &self,
     ) -> (ArrayVec<Move, MAX_LEGAL_MOVES>, usize) {
@@ -156,17 +187,21 @@ impl Position {
     /// Generate moves.
     fn generate_all(&self, av: &mut ArrayVec<Move, MAX_LEGAL_MOVES>) {
         let target = !self.player_bitboard(self.side_to_move());
-        self.generate_for_fu(av, &target);
-        self.generate_for_ky(av, &target);
-        self.generate_for_ke(av, &target);
-        self.generate_for_gi(av, &target);
-        self.generate_for_ka(av, &target);
-        self.generate_for_hi(av, &target);
-        self.generate_for_ki(av, &target);
-        self.generate_for_ou(av, &target);
-        self.generate_for_um(av, &target);
-        self.generate_for_ry(av, &target);
+        self.generate_board_moves(av, &target);
         self.generate_drop(av, &!self.occupied_bitboard());
+    }
+
+    fn generate_board_moves(&self, av: &mut ArrayVec<Move, MAX_LEGAL_MOVES>, target: &Bitboard) {
+        self.generate_for_fu(av, target);
+        self.generate_for_ky(av, target);
+        self.generate_for_ke(av, target);
+        self.generate_for_gi(av, target);
+        self.generate_for_ka(av, target);
+        self.generate_for_hi(av, target);
+        self.generate_for_ki(av, target);
+        self.generate_for_ou(av, target);
+        self.generate_for_um(av, target);
+        self.generate_for_ry(av, target);
     }
     /// Generate moves to evade check, optimized using AttackInfo.
     fn generate_evasions(&self, av: &mut ArrayVec<Move, MAX_LEGAL_MOVES>) {
@@ -418,10 +453,22 @@ impl Position {
         }
     }
     fn generate_drop(&self, av: &mut ArrayVec<Move, MAX_LEGAL_MOVES>, target: &Bitboard) {
+        self.generate_filtered_drops(av, target, None);
+    }
+
+    fn generate_filtered_drops(
+        &self,
+        av: &mut ArrayVec<Move, MAX_LEGAL_MOVES>,
+        target: &Bitboard,
+        check: Option<(Square, Bitboard)>,
+    ) {
         let c = self.side_to_move();
         let hand = self.hand(self.side_to_move());
         for pk in Hand::all_hand_pieces().filter(|&pk| hand.count(pk).unwrap_or_default() > 0) {
             let mut target = *target;
+            if let Some((king, occupied)) = check {
+                target &= ATTACK_TABLE.attack(pk, king, c.flip(), &occupied);
+            }
             if pk == PieceKind::Pawn {
                 target &= (self.player_bitboard(c) & self.piece_kind_bitboard(PieceKind::Pawn))
                     .vacant_files();
@@ -631,13 +678,29 @@ mod tests {
             let pos = Position::new(
                 PartialPosition::from_usi(&format!("sfen {sfen}")).expect("valid sfen"),
             );
+            let reference = quiescence_reference_moves(&pos);
             assert_eq!(
-                sorted_move_debug(quiescence_reference_moves(&pos)),
+                sorted_move_debug(reference.clone()),
                 sorted_move_debug(pos.legal_quiescence_moves()),
                 "line {}: {}",
                 i + 1,
                 sfen
             );
+            if !pos.in_check() {
+                for include_drops in [false, true] {
+                    let mut expected = reference.clone();
+                    expected.retain(|mv| include_drops || mv.from().is_some());
+                    let (direct, generated) =
+                        pos.legal_tactical_moves_with_drop_checks(include_drops);
+                    assert!(generated >= direct.len());
+                    assert_eq!(
+                        sorted_move_debug(expected),
+                        sorted_move_debug(direct),
+                        "line {}, include_drops={include_drops}: {sfen}",
+                        i + 1
+                    );
+                }
+            }
         }
     }
 

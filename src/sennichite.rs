@@ -21,9 +21,21 @@ pub struct HistoryEntry {
     pub gave_check: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+const REPETITION_BUCKETS: usize = 1024;
+
+#[derive(Debug, Clone)]
 pub struct GameHistory {
     entries: Vec<HistoryEntry>,
+    repetition_candidates: Box<[u32; REPETITION_BUCKETS]>,
+}
+
+impl Default for GameHistory {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            repetition_candidates: Box::new([0; REPETITION_BUCKETS]),
+        }
+    }
 }
 
 impl GameHistory {
@@ -32,7 +44,7 @@ impl GameHistory {
     }
 
     pub fn record_initial_position(&mut self, position: &Position) {
-        self.entries.push(HistoryEntry {
+        self.push(HistoryEntry {
             key: PositionHasher::calculate_hash(position),
             side_to_move: position.side_to_move(),
             moved_by: None,
@@ -49,7 +61,7 @@ impl GameHistory {
             .last()
             .filter(|previous| previous.side_to_move != side_to_move)
             .map(|previous| previous.side_to_move);
-        self.entries.push(HistoryEntry {
+        self.push(HistoryEntry {
             key: PositionHasher::calculate_hash(position),
             side_to_move,
             moved_by,
@@ -59,7 +71,7 @@ impl GameHistory {
 
     pub fn record_position_after_move(&mut self, position: &Position, moved_by: Color) {
         debug_assert_eq!(position.side_to_move(), moved_by.flip());
-        self.entries.push(HistoryEntry {
+        self.push(HistoryEntry {
             key: PositionHasher::calculate_hash(position),
             side_to_move: position.side_to_move(),
             moved_by: Some(moved_by),
@@ -67,8 +79,20 @@ impl GameHistory {
         });
     }
 
+    fn push(&mut self, entry: HistoryEntry) {
+        self.repetition_candidates[Self::repetition_bucket(entry.key)] += 1;
+        self.entries.push(entry);
+    }
+
     pub fn unrecord_last_position(&mut self) {
-        self.entries.pop();
+        if let Some(entry) = self.entries.pop() {
+            self.repetition_candidates[Self::repetition_bucket(entry.key)] -= 1;
+        }
+    }
+
+    #[inline]
+    fn repetition_bucket(key: u64) -> usize {
+        (key as usize) & (REPETITION_BUCKETS - 1)
     }
 
     pub fn get_position_count(&self, position: &Position) -> u32 {
@@ -100,6 +124,7 @@ impl GameHistory {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.repetition_candidates.fill(0);
     }
 
     pub fn len(&self) -> usize {
@@ -115,6 +140,11 @@ impl GameHistory {
     }
 
     fn adjudicate_key(&self, target_key: u64, side_to_move: Color) -> SennichiteStatus {
+        // Every exact repetition shares a bucket. Collisions only cause an
+        // unnecessary scan, and the exact keys below decide the result.
+        if self.repetition_candidates[Self::repetition_bucket(target_key)] < 4 {
+            return SennichiteStatus::None;
+        }
         let mut occurrence_count = 0;
         let mut start = None;
         let Some(end) = self
@@ -205,7 +235,7 @@ mod tests {
         moved_by: Color,
         gave_check: bool,
     ) {
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key,
             side_to_move,
             moved_by: Some(moved_by),
@@ -217,7 +247,7 @@ mod tests {
     fn ordinary_fourfold_repetition_is_a_draw() {
         let mut history = GameHistory::new();
         let repeated_key = 7;
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key: repeated_key,
             side_to_move: Color::Black,
             moved_by: None,
@@ -245,7 +275,7 @@ mod tests {
     fn only_a_side_checking_on_every_move_loses() {
         let mut history = GameHistory::new();
         let repeated_key = 9;
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key: repeated_key,
             side_to_move: Color::Black,
             moved_by: None,
@@ -275,7 +305,7 @@ mod tests {
     fn a_non_check_inside_the_repetition_interval_makes_it_a_draw() {
         let mut history = GameHistory::new();
         let repeated_key = 11;
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key: repeated_key,
             side_to_move: Color::Black,
             moved_by: None,
@@ -309,7 +339,7 @@ mod tests {
     fn mixed_checks_by_both_sides_are_not_continuous_check() {
         let mut history = GameHistory::new();
         let repeated_key = 13;
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key: repeated_key,
             side_to_move: Color::Black,
             moved_by: None,
@@ -337,7 +367,7 @@ mod tests {
     fn undo_restores_the_previous_adjudication() {
         let mut history = GameHistory::new();
         let repeated_key = 17;
-        history.entries.push(HistoryEntry {
+        history.push(HistoryEntry {
             key: repeated_key,
             side_to_move: Color::Black,
             moved_by: None,
@@ -367,6 +397,23 @@ mod tests {
     }
 
     #[test]
+    fn repetition_prefilter_collisions_do_not_adjudicate_different_positions() {
+        let mut history = GameHistory::new();
+        for turn in 0..4 {
+            let key = 1 + turn * REPETITION_BUCKETS as u64;
+            push(&mut history, key, Color::Black, Color::White, false);
+            push(&mut history, key + 1, Color::White, Color::Black, false);
+        }
+        assert_eq!(
+            SennichiteStatus::None,
+            history.adjudicate_key(1, Color::Black)
+        );
+        history.clear();
+        assert!(history.is_empty());
+        assert_eq!(history.repetition_candidates[1], 0);
+    }
+
+    #[test]
     fn history_is_not_truncated_at_legacy_capacity() {
         let mut detector = SennichiteDetector::<8>::new();
         for ply in 0..301 {
@@ -375,7 +422,7 @@ mod tests {
             } else {
                 Color::White
             };
-            detector.history.entries.push(HistoryEntry {
+            detector.history.push(HistoryEntry {
                 key: ply,
                 side_to_move,
                 moved_by: (ply > 0).then_some(side_to_move.flip()),

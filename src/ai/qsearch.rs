@@ -189,6 +189,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 include_checking_drops,
             );
         }
+        if self.selective_search {
+            return position.legal_tactical_moves_with_drop_checks(include_checking_drops);
+        }
         if !include_checking_drops {
             return Self::filter_quiescence_moves_from_legal(
                 position,

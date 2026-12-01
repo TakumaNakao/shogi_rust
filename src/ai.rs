@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 const MAX_DEPTH: usize = 64;
 const ASPIRATION_WINDOW: f32 = 300.0;
+// Leave mate and repetition windows outside selective pruning.
+const SELECTIVE_SCORE_LIMIT: f32 = 20_000.0;
 const CHECK_MOVE_BONUS: i32 = 2_000;
 const SEE_ORDERING_SCALE: i32 = 20;
 const CHECK_EVASION_EXTENSION_MAX_REPLIES: usize = 3;
@@ -67,6 +69,8 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
     search_generation: u32,
     stop_signal: Option<Arc<AtomicBool>>,
     eval_context: Option<EvaluationContext>,
+    null_search: bool,
+    selective_search: bool,
     last_completed_depth: u8,
     last_root_score: Option<f32>,
     last_pv: Vec<Move>,
@@ -75,6 +79,7 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
 
 impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     pub fn new(evaluator: E) -> Self {
+        let selective_search = evaluator.prefers_selective_search();
         ShogiAI {
             move_ordering: MoveOrdering::new(),
             evaluator,
@@ -101,6 +106,8 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             search_generation: 0,
             stop_signal: None,
             eval_context: None,
+            null_search: false,
+            selective_search,
             last_completed_depth: 0,
             last_root_score: None,
             last_pv: Vec::new(),
@@ -300,6 +307,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     }
 
     pub fn recover_from_search_failure(&mut self, position: &Position) {
+        self.null_search = false;
         self.move_ordering.clear();
         self.sennichite_detector.clear();
         self.transposition_table.clear();
@@ -379,7 +387,16 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
     }
 
-    fn search_ordering_score(&mut self, position: &mut Position, mv: Move) -> i32 {
+    fn search_ordering_score(&self, position: &Position, mv: Move) -> i32 {
+        self.search_ordering_score_given_check(position, mv, position.is_check_move(mv))
+    }
+
+    fn search_ordering_score_given_check(
+        &self,
+        position: &Position,
+        mv: Move,
+        gives_check: bool,
+    ) -> i32 {
         let mut score = self.move_ordering.score_move(&mv, position);
         if let Move::Normal { promote, .. } = mv {
             if promote {
@@ -387,7 +404,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             }
         }
         score += self.see(position, mv) * SEE_ORDERING_SCALE;
-        if position.is_check_move(mv) {
+        if gives_check {
             score += CHECK_MOVE_BONUS;
         }
         score
@@ -398,6 +415,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     }
 
     fn sennichite_score(&self, position: &Position) -> Option<f32> {
+        if self.null_search {
+            return None;
+        }
         match self.is_sennichite_internal(position) {
             SennichiteStatus::None => None,
             SennichiteStatus::Draw => Some(0.0),

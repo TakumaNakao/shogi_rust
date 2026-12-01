@@ -12,6 +12,11 @@ pub enum EvaluationContext {
 pub trait Evaluator {
     fn evaluate(&self, position: &Position) -> f32;
 
+    /// Whether this evaluator has been qualified with selective search.
+    fn prefers_selective_search(&self) -> bool {
+        false
+    }
+
     #[cfg(feature = "halfkp64")]
     fn allow_quiescence_capture(&self, _position: &Position, _mv: Move, _gap: i32) -> bool {
         false
@@ -44,6 +49,10 @@ pub trait Evaluator {
 }
 
 impl<T: Evaluator + ?Sized> Evaluator for Arc<T> {
+    fn prefers_selective_search(&self) -> bool {
+        (**self).prefers_selective_search()
+    }
+
     fn evaluate(&self, position: &Position) -> f32 {
         (**self).evaluate(position)
     }
