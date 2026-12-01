@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[cfg(feature = "halfkp64")]
+mod capture_policy;
 mod codec;
 mod constants;
 mod debug;

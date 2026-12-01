@@ -58,7 +58,11 @@ impl HalfKpModel {
     pub const MAGIC: &'static [u8; 8] = HALFKP_MAGIC;
 
     pub fn load(path: &Path) -> Result<Self> {
-        let flat = HalfKpFlatModel::decode(&std::fs::read(path)?)?;
+        Self::from_bytes(&std::fs::read(path)?)
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let flat = HalfKpFlatModel::decode(bytes)?;
         let feature_emb = feature_rows_from_flat(flat.feature_emb)?;
         Ok(Self {
             target_scale: flat.header.target_scale,

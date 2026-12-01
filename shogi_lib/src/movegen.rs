@@ -79,6 +79,15 @@ impl Position {
         (av, generated)
     }
 
+    /// Reports attacks on a legal capture's target after its source is vacated.
+    /// Pinned defenders still count here, so an empty set rules out a recapture.
+    pub fn has_pseudo_recapture_after_capture(&self, from: Square, to: Square) -> bool {
+        let occupied = self.occupied_bitboard() & !Bitboard::single(from);
+        !self
+            .attackers_to(self.side_to_move().flip(), to, &occupied)
+            .is_empty()
+    }
+
     pub fn has_legal_evasion(&self) -> bool {
         if !self.in_check() {
             return true;
@@ -565,6 +574,28 @@ mod tests {
     fn from_default() {
         let pos = Position::default();
         assert_eq!(30, pos.legal_moves().len());
+    }
+
+    #[test]
+    fn pseudo_recapture_detects_a_rook_line_opened_by_the_capture() {
+        let from = Square::new(5, 5).unwrap();
+        let to = Square::new(5, 4).unwrap();
+        let capture = Move::Normal {
+            from,
+            to,
+            promote: false,
+        };
+        for (sfen, expected) in [
+            ("8k/9/9/4p4/4G4/4r4/9/9/K8 b - 1", true),
+            ("8k/9/9/4p4/4G4/4P4/4r4/9/K8 b - 1", false),
+        ] {
+            let mut pos =
+                Position::new(PartialPosition::from_usi(&format!("sfen {sfen}")).unwrap());
+            assert!(pos.legal_moves().contains(&capture));
+            assert_eq!(pos.has_pseudo_recapture_after_capture(from, to), expected);
+            pos.do_move(capture);
+            assert_eq!(pos.legal_moves().iter().any(|mv| mv.to() == to), expected);
+        }
     }
 
     #[test]

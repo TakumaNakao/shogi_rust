@@ -144,16 +144,59 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     fn filter_quiescence_moves_from_legal(
         position: &Position,
         mut moves: LegalMoves,
+        include_checking_drops: bool,
     ) -> (LegalMoves, usize) {
         let generated = moves.len();
         moves.retain(|m| {
             if let Move::Normal { to, .. } = *m {
                 position.piece_at(to).is_some() || position.is_check_move(*m)
             } else {
-                position.is_check_move(*m)
+                include_checking_drops && position.is_check_move(*m)
             }
         });
         (moves, generated)
+    }
+
+    fn skip_quiescence_capture(&self, position: &Position, mv: Move) -> bool {
+        let gain = self.see(position, mv);
+        if gain >= 0 {
+            return false;
+        }
+        #[cfg(feature = "halfkp64")]
+        if self.evaluator.allow_quiescence_capture(position, mv, -gain) {
+            return false;
+        }
+        true
+    }
+
+    fn obtain_quiescence_moves(
+        &self,
+        position: &Position,
+        precomputed: Option<LegalMoves>,
+        _quiescence_ply: u8,
+    ) -> (LegalMoves, usize) {
+        #[cfg(feature = "halfkp64")]
+        let include_checking_drops = self
+            .evaluator
+            .allow_quiescence_checking_drops(_quiescence_ply);
+        #[cfg(not(feature = "halfkp64"))]
+        let include_checking_drops = true;
+
+        if let Some(moves) = precomputed {
+            return Self::filter_quiescence_moves_from_legal(
+                position,
+                moves,
+                include_checking_drops,
+            );
+        }
+        if !include_checking_drops {
+            return Self::filter_quiescence_moves_from_legal(
+                position,
+                position.legal_moves(),
+                false,
+            );
+        }
+        position.legal_quiescence_moves_with_generated_count()
     }
 
     pub(super) fn quiescence_search_internal(
@@ -191,9 +234,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let generated = moves.len();
             (moves, generated)
         } else {
-            precomputed_moves
-                .map(|moves| Self::filter_quiescence_moves_from_legal(position, moves))
-                .unwrap_or_else(|| position.legal_quiescence_moves_with_generated_count())
+            self.obtain_quiescence_moves(position, precomputed_moves, quiescence_ply)
         };
 
         self.quiescence_moves_generated += generated_moves as u64;
@@ -223,7 +264,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         scored_moves.sort_unstable_by_key(|a| -a.1);
 
         for (mv, _) in scored_moves {
-            if !in_check && self.see(position, mv) < 0 {
+            if !in_check && self.skip_quiescence_capture(position, mv) {
                 self.quiescence_see_skips += 1;
                 continue;
             }
@@ -312,9 +353,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let generated = moves.len();
             (moves, generated)
         } else {
-            precomputed_moves
-                .map(|moves| Self::filter_quiescence_moves_from_legal(position, moves))
-                .unwrap_or_else(|| position.legal_quiescence_moves_with_generated_count())
+            self.obtain_quiescence_moves(position, precomputed_moves, quiescence_ply)
         };
 
         self.quiescence_moves_generated += generated_moves as u64;
@@ -345,7 +384,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         scored_moves.sort_unstable_by_key(|a| -a.1);
 
         for (mv, _) in scored_moves {
-            if !in_check && self.see(position, mv) < 0 {
+            if !in_check && self.skip_quiescence_capture(position, mv) {
                 self.quiescence_see_skips += 1;
                 continue;
             }
@@ -426,6 +465,24 @@ mod tests {
                 -100.0
             }
         }
+    }
+
+    #[test]
+    fn disabling_checking_drops_keeps_tactical_board_moves_in_order() {
+        let position = position_from_sfen_or_usi("8k/9/9/4p4/4G4/9/9/9/K8 b R 1").unwrap();
+        let (full, _) = position.legal_quiescence_moves_with_generated_count();
+        assert!(full.iter().any(|mv| mv.from().is_none()));
+
+        let (limited, _) =
+            ShogiAI::<MaxPlyFixtureEvaluator, 256>::filter_quiescence_moves_from_legal(
+                &position,
+                position.legal_moves(),
+                false,
+            );
+        assert!(!limited.is_empty());
+        assert!(limited
+            .iter()
+            .eq(full.iter().filter(|mv| mv.from().is_some())));
     }
 
     #[test]
