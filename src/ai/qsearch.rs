@@ -425,9 +425,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             self.sennichite_detector.unrecord_last_position();
             self.undo_move(position, mv);
 
-            let Some(mut child) = score_result else {
-                return None;
-            };
+            let mut child = score_result?;
             let negated_score = -child.score;
             if negated_score > best_score {
                 best_score = negated_score;

@@ -88,7 +88,10 @@ pub fn run() -> Result<()> {
                 || output.sha256 != sha256_file(path)?
                 || output.records != Some(manifest.records)
             {
-                return Err(anyhow!("invalid or incompatible HKST input {}", path.display()));
+                return Err(anyhow!(
+                    "invalid or incompatible HKST input {}",
+                    path.display()
+                ));
             }
             Ok(manifest)
         })
@@ -124,7 +127,9 @@ pub fn run() -> Result<()> {
             .zip(&manifests)
             .map(|(path, manifest)| artifact_metadata(path, Some(manifest.records)))
             .collect::<Result<Vec<_>>>()?,
-        model: manifests.first().and_then(|manifest| manifest.model.clone()),
+        model: manifests
+            .first()
+            .and_then(|manifest| manifest.model.clone()),
         engine_binary: std::env::current_exe()
             .ok()
             .and_then(|path| artifact_metadata(&path, None).ok()),
@@ -142,8 +147,12 @@ pub fn run() -> Result<()> {
         }),
         jobs: Some(1),
         random_seeds: vec![args.seed],
-        phase_policy_version: manifests.first().and_then(|manifest| manifest.phase_policy_version),
-        split_policy_version: manifests.first().and_then(|manifest| manifest.split_policy_version),
+        phase_policy_version: manifests
+            .first()
+            .and_then(|manifest| manifest.phase_policy_version),
+        split_policy_version: manifests
+            .first()
+            .and_then(|manifest| manifest.split_policy_version),
         parent_manifest_sha256: args
             .input
             .iter()
@@ -166,15 +175,15 @@ pub fn run() -> Result<()> {
     let mut records_read = 0_u64;
     let mut shard_records = vec![0_u64; args.shards];
     'inputs: for (path, manifest) in args.input.iter().zip(&manifests) {
-        let mut reader = SearchTeacherReader::open(path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let mut reader =
+            SearchTeacherReader::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut input_records = 0_u64;
         while let Some(record) = reader.read_record()? {
             if args.max_records.is_some_and(|limit| records_read >= limit) {
                 break 'inputs;
             }
-            let shard = (splitmix64(record.position_hash ^ args.seed) % args.shards as u64)
-                as usize;
+            let shard =
+                (splitmix64(record.position_hash ^ args.seed) % args.shards as u64) as usize;
             writers[shard].write_record(&record)?;
             records_read += 1;
             input_records += 1;

@@ -27,8 +27,8 @@ pub mod halfkp_search_dedup;
 pub mod halfkp_search_gate;
 pub mod halfkp_search_objective;
 pub mod halfkp_search_objective_eval;
-pub mod halfkp_search_split_filter;
 pub mod halfkp_search_shuffle;
+pub mod halfkp_search_split_filter;
 pub mod halfkp_search_teacher;
 pub mod halfkp_search_train;
 pub mod halfkp_static_gate;
@@ -44,3 +44,7 @@ pub mod kpp_position_pool;
 pub mod kpp_self_learn;
 pub mod rank_stats;
 pub mod scratch_lineage;
+
+pub mod halfkp_frequency_evaluate {
+    pub use super::halfkp_mmto_train::evaluate as run;
+}

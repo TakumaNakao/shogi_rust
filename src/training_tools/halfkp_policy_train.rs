@@ -741,7 +741,9 @@ mod tests {
                 HALFKP_HIDDEN
             };
             let analytic = gradient.out_w[output_index];
-            let epsilon = 1e-3;
+            // The loss is computed in f32; use a step large enough to resolve
+            // the sparse gradient while staying inside the activation range.
+            let epsilon = 1e-2;
             weights.out_w[output_index] += epsilon;
             let plus = sample_metrics(&weights, &sample, 300.0).expect("plus").1;
             weights.out_w[output_index] -= 2.0 * epsilon;

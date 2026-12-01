@@ -830,10 +830,12 @@ mod tests {
     fn header_has_stable_golden_prefix() {
         let mut bytes = Vec::new();
         write_header(&mut bytes, &header(), 3).expect("header");
-        assert_eq!(
-            &bytes[..32],
-            b"HKCL0004\x04\0\0\0\x40\0\0\0\x08\x9c\x01\0\x03\0\0\0\0\0\0\0\xb5\0\0\0"
-        );
+        let mut expected =
+            *b"HKCL0004\x04\0\0\0\x20\0\0\0\x08\x9c\x01\0\x03\0\0\0\0\0\0\0\xb5\0\0\0";
+        if cfg!(feature = "halfkp64") {
+            expected[12] = 0x40;
+        }
+        assert_eq!(&bytes[..32], &expected);
     }
 
     #[test]

@@ -29,13 +29,18 @@ production buildではtraining/research targetと、それらだけが使う`csa
 ## Supported training
 
 - data preparation: `csa_policy_dump`, `csa_rate_stats`, `dataset_build`,
-  `halfkp_dataset_shard`, `halfkp_rank_dataset`, `jsonl_shard`, `kpp_position_pool`,
-  `rank_stats`
-- teacher/trainer: `bonanza_pairwise_train`, `halfkp_kpp_train`,
-  `halfkp_mmto_train`, `halfkp_frequency_evaluate`,
-  `halfkp_search_teacher`, `halfkp_search_train`, `halfkp_scratch_eval`, `halfkp_scratch_init`,
-  `halfkp_scratch_train`,
-  `halfkp_train`, `kpp_learn`, `kpp_self_learn`
+  `halfkp_dataset_prepare`, `halfkp_dataset_shard`, `halfkp_exact_generate`,
+  `halfkp_game_generate`, `halfkp_health_generate`, `halfkp_rank_dataset`,
+  `halfkp_search_dedup`, `halfkp_search_shuffle`, `halfkp_search_split_filter`,
+  `halfkp_symmetry_generate`, `jsonl_shard`, `kpp_position_pool`, `rank_stats`
+- teacher/trainer: `bonanza_pairwise_train`, `halfkp_kpp_train`, `halfkp_mmto_train`,
+  `halfkp_policy_train`, `halfkp_scratch_init`, `halfkp_scratch_train`,
+  `halfkp_search_teacher`, `halfkp_search_train`, `halfkp_train`, `kpp_learn`, `kpp_self_learn`
+- evaluation and audit: `game_dataset_audit`, `halfkp_curriculum_audit`,
+  `halfkp_frequency_evaluate`, `halfkp_mmto_audit`, `halfkp_opening_report`,
+  `halfkp_prediction_compare`, `halfkp_promotion_match`, `halfkp_scratch_eval`,
+  `halfkp_search_gate`, `halfkp_search_objective_eval`, `halfkp_static_gate`,
+  `halfkp_value_compare`, `halfkp_wdl_audit`
 
 `halfkp_frequency_evaluate`はtrainerと同じfresh qsearch・頻度損失で固定holdoutを評価する。
 学習を行わず、モデル/inputのSHA、実際に選ばれた手の頻度指標、両損失をJSONへ保存する。
