@@ -112,9 +112,8 @@ impl HalfKpFlatModel {
                 bytes.len()
             ));
         }
-        let mut values = bytes[HALFKP_HEADER_LEN..]
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let (encoded_values, _) = bytes[HALFKP_HEADER_LEN..].as_chunks::<4>();
+        let mut values = encoded_values.iter().copied().map(f32::from_le_bytes);
         let feature_emb = values
             .by_ref()
             .take(HALFKP_INPUTS * HALFKP_HIDDEN)
@@ -264,9 +263,11 @@ pub(super) fn read_f32_vec(file: &mut File, len: usize) -> Result<Vec<f32>> {
         .ok_or_else(|| anyhow!("f32 vector byte length overflow"))?;
     let mut bytes = vec![0u8; byte_len];
     file.read_exact(&mut bytes)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+    let (encoded_values, _) = bytes.as_chunks::<4>();
+    Ok(encoded_values
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect())
 }
 
@@ -280,14 +281,6 @@ pub(super) fn feature_rows_from_flat(values: Vec<f32>) -> Result<Box<[HalfKpFeat
     if values.len() != HALFKP_INPUTS * HALFKP_HIDDEN {
         return Err(anyhow!("invalid HalfKP feature row length"));
     }
-    let rows = values
-        .chunks_exact(HALFKP_HIDDEN)
-        .map(|chunk| {
-            let row: [f32; HALFKP_HIDDEN] = chunk
-                .try_into()
-                .expect("chunks_exact guarantees HalfKP row width");
-            HalfKpFeatureRow(row)
-        })
-        .collect::<Vec<_>>();
-    Ok(rows.into_boxed_slice())
+    let (rows, _) = values.as_chunks::<HALFKP_HIDDEN>();
+    Ok(rows.iter().copied().map(HalfKpFeatureRow).collect())
 }
