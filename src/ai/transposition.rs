@@ -78,15 +78,79 @@ impl SharedTranspositionTable {
     }
 }
 
+type TranspositionCluster = [Option<(u64, TranspositionEntry)>; 2];
+
+pub(super) struct ClusteredTranspositionTable {
+    clusters: Box<[TranspositionCluster]>,
+}
+
+impl ClusteredTranspositionTable {
+    pub(super) fn new() -> Self {
+        Self {
+            clusters: vec![[None; 2]; 1 << 18].into_boxed_slice(),
+        }
+    }
+
+    fn index(&self, hash: u64) -> usize {
+        (hash ^ (hash >> 32)) as usize & (self.clusters.len() - 1)
+    }
+
+    fn get(&self, hash: u64) -> Option<TranspositionEntry> {
+        self.clusters[self.index(hash)]
+            .iter()
+            .flatten()
+            .find_map(|&(key, entry)| (key == hash).then_some(entry))
+    }
+
+    fn insert(&mut self, hash: u64, entry: TranspositionEntry) {
+        let index = self.index(hash);
+        let cluster = &mut self.clusters[index];
+        for (key, old) in cluster.iter_mut().flatten() {
+            if *key == hash {
+                if entry.node_type == NodeType::Exact
+                    || entry.depth.saturating_add(2) >= old.depth
+                    || entry.generation.wrapping_sub(old.generation) > 1
+                {
+                    *old = entry;
+                }
+                return;
+            }
+        }
+        let by_priority = |slot: &Option<(u64, TranspositionEntry)>| {
+            slot.map(|(_, old)| {
+                i32::from(old.depth) + 3 * i32::from(old.node_type == NodeType::Exact)
+                    - 5 * entry.generation.wrapping_sub(old.generation).min(50) as i32
+            })
+            .unwrap_or(i32::MIN)
+        };
+        let victim = usize::from(by_priority(&cluster[1]) < by_priority(&cluster[0]));
+        cluster[victim] = Some((hash, entry));
+    }
+
+    fn clear(&mut self) {
+        self.clusters.fill([None; 2]);
+    }
+}
+
 pub(super) enum TranspositionTable {
     Local(HashMap<u64, TranspositionEntry>),
+    Clustered(ClusteredTranspositionTable),
     Shared(Arc<SharedTranspositionTable>),
 }
 
 impl TranspositionTable {
+    pub(super) fn local(selective_search: bool) -> Self {
+        if selective_search {
+            Self::Clustered(ClusteredTranspositionTable::new())
+        } else {
+            Self::Local(HashMap::new())
+        }
+    }
+
     pub(super) fn get(&self, hash: u64) -> Option<TranspositionEntry> {
         match self {
             Self::Local(table) => table.get(&hash).copied(),
+            Self::Clustered(table) => table.get(hash),
             Self::Shared(table) => table.get(hash),
         }
     }
@@ -96,6 +160,7 @@ impl TranspositionTable {
             Self::Local(table) => {
                 table.insert(hash, entry);
             }
+            Self::Clustered(table) => table.insert(hash, entry),
             Self::Shared(table) => table.insert(hash, entry),
         }
     }
@@ -103,6 +168,7 @@ impl TranspositionTable {
     pub(super) fn clear(&mut self) {
         match self {
             Self::Local(table) => table.clear(),
+            Self::Clustered(table) => table.clear(),
             Self::Shared(table) => table.clear(),
         }
     }
@@ -110,7 +176,7 @@ impl TranspositionTable {
     pub(super) fn local_len(&self) -> Option<usize> {
         match self {
             Self::Local(table) => Some(table.len()),
-            Self::Shared(_) => None,
+            Self::Clustered(_) | Self::Shared(_) => None,
         }
     }
 }

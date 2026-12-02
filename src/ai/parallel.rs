@@ -62,7 +62,7 @@ where
 
         if threads == 1 {
             if matches!(&self.transposition_table, TranspositionTable::Shared(_)) {
-                self.transposition_table = TranspositionTable::Local(HashMap::new());
+                self.transposition_table = TranspositionTable::local(self.selective_search);
             }
             return match catch_unwind(AssertUnwindSafe(|| {
                 self.find_best_move_with_root_offset(
@@ -85,7 +85,7 @@ where
 
         let shared_tt = match &self.transposition_table {
             TranspositionTable::Shared(table) => table.clone(),
-            TranspositionTable::Local(_) => {
+            TranspositionTable::Local(_) | TranspositionTable::Clustered(_) => {
                 let table = Arc::new(SharedTranspositionTable::new());
                 self.transposition_table = TranspositionTable::Shared(table.clone());
                 table
@@ -119,8 +119,11 @@ where
                     match thread::Builder::new()
                         .stack_size(SEARCH_THREAD_STACK_BYTES)
                         .spawn_scoped(scope, move || {
-                            let mut worker =
-                                ShogiAI::new_with_shared_tt(evaluator, table, generation);
+                            let mut worker = ShogiAI::with_transposition_table(
+                                evaluator,
+                                Some(table),
+                                generation,
+                            );
                             worker.sennichite_detector = worker_history;
                             worker.set_emit_info(false);
                             worker.set_stop_signal(Some(worker_stop_signal.clone()));

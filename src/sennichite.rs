@@ -98,10 +98,20 @@ impl GameHistory {
     pub fn get_position_count(&self, position: &Position) -> u32 {
         let target_key = PositionHasher::calculate_hash(position);
         let side_to_move = position.side_to_move();
+        let candidates = self.repetition_candidates[Self::repetition_bucket(target_key)];
+        if candidates == 0 {
+            return 0;
+        }
         self.entries
             .iter()
             .filter(|entry| entry.key == target_key && entry.side_to_move == side_to_move)
             .count() as u32
+    }
+
+    pub(crate) fn has_prior_occurrence(&self, position: &Position) -> bool {
+        let key = position.key();
+        self.repetition_candidates[Self::repetition_bucket(key)] > 1
+            && self.get_position_count(position) > 1
     }
 
     pub fn adjudicate(&self, position: &Position) -> SennichiteStatus {

@@ -94,10 +94,12 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 sorted_moves.insert(0, mv);
             }
         }
+        if self.selective_search {
+            return self.search_ordered_root(position, max_depth, root_offset, sorted_moves);
+        }
         let mut best_move = sorted_moves.first().map(|&(mv, _)| mv);
         let mut previous_eval = None;
 
-        let root_in_check = position.in_check();
         for depth in 1..=max_depth {
             if let Some(previous_best) = best_move {
                 if let Some(pos) = sorted_moves.iter().position(|&(m, _)| m == previous_best) {
@@ -119,16 +121,12 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let aspiration_beta = beta;
             let mut search_interrupted = false;
 
-            for (index, &(mv, _)) in sorted_moves.iter().enumerate() {
+            for &(mv, _) in &sorted_moves {
                 if self.is_time_up() {
                     search_interrupted = true;
                     break;
                 }
 
-                let quiet = !root_in_check
-                    && !matches!(mv, Move::Normal { promote: true, .. })
-                    && position.piece_at(mv.to()).is_none()
-                    && !position.is_check_move(mv);
                 let moved_by = position.side_to_move();
                 self.make_move(position, mv);
                 self.sennichite_detector
@@ -136,29 +134,8 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 let eval_result = if let Some(score) = self.sennichite_score(position) {
                     Some((score, Vec::new()))
                 } else if current_best_move_for_depth.is_some() && alpha.is_finite() {
-                    let reduction = if self.selective_search
-                        && quiet
-                        && depth >= 4
-                        && index >= 6
-                        && alpha.abs() < SELECTIVE_SCORE_LIMIT
-                    {
-                        if depth >= 6 && index >= 16 {
-                            2
-                        } else {
-                            1
-                        }
-                    } else {
-                        0
-                    };
-                    let mut result = self.search_root_child(
-                        position,
-                        depth - 1 - reduction,
-                        -alpha - 1.0,
-                        -alpha,
-                    );
-                    if reduction > 0 && result.as_ref().is_some_and(|(score, _)| -*score > alpha) {
-                        result = self.search_root_child(position, depth - 1, -alpha - 1.0, -alpha);
-                    }
+                    let mut result =
+                        self.search_root_child(position, depth - 1, -alpha - 1.0, -alpha);
                     if result.as_ref().is_some_and(|(score, _)| -*score > alpha) {
                         result = self.search_root_child(position, depth - 1, -beta, -alpha);
                     }
@@ -278,5 +255,152 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             }
         }
         best_move
+    }
+    fn search_ordered_root(
+        &mut self,
+        position: &mut Position,
+        max_depth: u8,
+        root_offset: usize,
+        moves: Vec<(Move, i32)>,
+    ) -> Option<Move> {
+        let in_check = position.in_check();
+        let mut moves = moves
+            .into_iter()
+            .map(|(mv, _)| {
+                let quiet = !in_check
+                    && !matches!(mv, Move::Normal { promote: true, .. })
+                    && position.piece_at(mv.to()).is_none()
+                    && !position.is_check_move(mv);
+                (mv, quiet, 0u64)
+            })
+            .collect::<Vec<_>>();
+        if root_offset != 0 {
+            let len = moves.len();
+            moves.rotate_left(root_offset % len);
+        }
+        let mut best = moves[0].0;
+        let mut last_score = 0.0;
+        'depths: for depth in 1..=max_depth {
+            let mut width = if depth >= 4 { 125.0 } else { f32::INFINITY };
+            let mut alpha = last_score - width;
+            let mut beta = last_score + width;
+            loop {
+                let initial_alpha = alpha;
+                let mut best_score = f32::NEG_INFINITY;
+                let mut best_index = 0;
+                let mut best_pv = Vec::new();
+                for (index, (mv, quiet, work)) in moves.iter_mut().enumerate() {
+                    if self.is_time_up() {
+                        break 'depths;
+                    }
+                    let mv = *mv;
+                    let before = self.nodes_searched;
+                    let moved_by = position.side_to_move();
+                    self.make_move(position, mv);
+                    self.sennichite_detector
+                        .record_position_after_move(position, moved_by);
+                    let result = if let Some(score) = self.sennichite_score(position) {
+                        Some((score, Vec::new()))
+                    } else if index == 0 || !alpha.is_finite() {
+                        self.search_root_child(position, depth - 1, -beta, -alpha)
+                    } else {
+                        let reduction = if *quiet
+                            && depth >= 4
+                            && index >= 6
+                            && alpha.abs() < SELECTIVE_SCORE_LIMIT
+                        {
+                            if depth >= 6 && index >= 16 {
+                                2
+                            } else {
+                                1
+                            }
+                        } else {
+                            0
+                        };
+                        let mut result = self.search_root_child(
+                            position,
+                            depth - 1 - reduction,
+                            -alpha - 1.0,
+                            -alpha,
+                        );
+                        if reduction > 0
+                            && result.as_ref().is_some_and(|(score, _)| -*score > alpha)
+                        {
+                            result =
+                                self.search_root_child(position, depth - 1, -alpha - 1.0, -alpha);
+                        }
+                        if result
+                            .as_ref()
+                            .is_some_and(|(score, _)| -*score > alpha && -*score < beta)
+                        {
+                            result = self.search_root_child(position, depth - 1, -beta, -alpha);
+                        }
+                        result
+                    };
+                    self.sennichite_detector.unrecord_last_position();
+                    self.undo_move(position, mv);
+                    let Some((score, pv)) = result else {
+                        break 'depths;
+                    };
+                    *work = self.nodes_searched - before;
+                    let score = -score;
+                    if score > best_score {
+                        best_index = index;
+                        best_score = score;
+                        best_pv = pv;
+                    }
+                    alpha = alpha.max(score);
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+                let leader = moves.remove(best_index);
+                moves.insert(0, leader);
+                if best_score <= initial_alpha || best_score >= beta {
+                    width *= 2.0;
+                    self.aspiration_researches += 1;
+                    if best_score <= initial_alpha {
+                        self.aspiration_fail_lows += 1;
+                        alpha = if width >= 2000.0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            initial_alpha - width
+                        };
+                    } else {
+                        self.aspiration_fail_highs += 1;
+                        alpha = initial_alpha;
+                        beta = if width >= 2000.0 {
+                            f32::INFINITY
+                        } else {
+                            beta + width
+                        };
+                    }
+                    continue;
+                }
+                best = leader.0;
+                last_score = best_score;
+                moves[1..].sort_by_key(|mv| std::cmp::Reverse(mv.2));
+                self.last_completed_depth = depth;
+                self.last_root_score = Some(best_score);
+                best_pv.insert(0, best);
+                self.last_pv = best_pv;
+                self.move_ordering
+                    .update_history(&best, position, i32::from(depth) * 20);
+                if let Some(observer) = self.observer.clone() {
+                    observer.on_info(&SearchInfo {
+                        depth,
+                        root_score: best_score,
+                        elapsed: self.start_time.unwrap().elapsed(),
+                        stats: self.search_stats(),
+                        pv: self.last_pv.clone(),
+                    });
+                }
+                if best_score.abs() >= SELECTIVE_SCORE_LIMIT {
+                    break 'depths;
+                }
+                break;
+            }
+        }
+        Some(best)
     }
 }

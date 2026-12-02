@@ -179,6 +179,7 @@ pub struct MoveOrdering {
     piece_to_history: PieceToHistory,
     butterfly_history: ButterflyHistory,
     counter_move_history: CounterMoveHistory,
+    continuation: Box<[i16]>,
 }
 
 impl MoveOrdering {
@@ -250,6 +251,57 @@ impl MoveOrdering {
         score
     }
 
+    fn continuation_index(previous: Move, current: Move) -> usize {
+        let hash = hash_move(previous).rotate_left(19) ^ hash_move(current).rotate_right(11);
+        (hash ^ (hash >> 40)) as usize & ((1 << 16) - 1)
+    }
+
+    pub(crate) fn score_with_continuation(&self, mv: &Move, position: &Position) -> i32 {
+        let history = self.score_move_without_counter(mv, position);
+        history
+            + position.last_move().map_or(0, |previous| {
+                let index = Self::continuation_index(previous, *mv);
+                self.continuation
+                    .get(index)
+                    .map_or(0, |&score| i32::from(score))
+            })
+    }
+
+    pub(crate) fn update_search_history(&mut self, mv: Move, position: &Position, delta: i32) {
+        const MAX_HISTORY: i32 = 8000;
+        fn apply(score: &mut i32, delta: i32) {
+            *score += delta - *score * delta.abs() / MAX_HISTORY;
+        }
+
+        let piece = match mv {
+            Move::Normal { from, .. } => position.piece_at(from).unwrap(),
+            Move::Drop { piece, .. } => piece,
+        };
+        let color = color_to_index(piece.color());
+        let piece_kind = board_piece_kind_index(piece.piece_kind());
+        let to = mv.to().array_index();
+        apply(
+            &mut self.piece_to_history.history[piece_kind][to][color],
+            delta,
+        );
+
+        if let Some(from) = mv.from() {
+            apply(
+                &mut self.butterfly_history.history[from.array_index()][to][color],
+                delta,
+            );
+        }
+        if let Some(previous) = position.last_move() {
+            if self.continuation.is_empty() {
+                self.continuation = vec![0; 1 << 16].into_boxed_slice();
+            }
+            let index = Self::continuation_index(previous, mv);
+            let mut score = i32::from(self.continuation[index]);
+            apply(&mut score, delta);
+            self.continuation[index] = score as i16;
+        }
+    }
+
     /// 指し手のリストをスコアに基づいてソートします。
     pub fn sort_moves(&self, moves: &mut ArrayVec<Move, 593>, position: &Position) {
         moves.sort_unstable_by_key(|m| -self.score_move(m, position));
@@ -287,6 +339,7 @@ impl MoveOrdering {
         self.piece_to_history.clear();
         self.butterfly_history.clear();
         self.counter_move_history.clear();
+        self.continuation.fill(0);
     }
 
     /// すべての履歴テーブルのスコアを減衰させます。
@@ -294,5 +347,8 @@ impl MoveOrdering {
         self.piece_to_history.decay();
         self.butterfly_history.decay();
         self.counter_move_history.decay();
+        for score in &mut self.continuation {
+            *score /= 2;
+        }
     }
 }

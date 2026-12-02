@@ -158,6 +158,11 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     }
 
     fn skip_quiescence_capture(&self, position: &Position, mv: Move) -> bool {
+        if self.selective_search {
+            return position
+                .capture_exchange_value(mv, get_piece_value)
+                .is_some_and(|gain| gain < -100 && !position.is_check_move(mv));
+        }
         let gain = self.see(position, mv);
         if gain >= 0 {
             return false;
@@ -175,6 +180,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         precomputed: Option<LegalMoves>,
         _quiescence_ply: u8,
     ) -> (LegalMoves, usize) {
+        if self.selective_search && _quiescence_ply >= 1 {
+            return position.legal_capture_moves_with_generated_count();
+        }
         #[cfg(feature = "halfkp64")]
         let include_checking_drops = self
             .evaluator

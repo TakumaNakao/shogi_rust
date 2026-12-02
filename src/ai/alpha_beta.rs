@@ -104,7 +104,13 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let tt_best_move = tt_entry.and_then(|entry| entry.best_move);
         let pv_node = beta - alpha > 1.0;
         if let Some(entry) = tt_entry {
-            if entry.generation == self.search_generation && entry.depth >= depth {
+            let age = self.search_generation.wrapping_sub(entry.generation);
+            let reusable = age == 0
+                || (self.selective_search
+                    && age <= 2
+                    && !self.null_search
+                    && !self.sennichite_detector.has_prior_occurrence(position));
+            if reusable && entry.depth >= depth {
                 let tt_score = score_from_tt(entry.score, ply_from_root);
                 let cutoff = match entry.node_type {
                     NodeType::Exact => true,
@@ -174,8 +180,14 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         scored_moves.sort_unstable_by_key(|a| -a.1);
         let mut sorted_moves = scored_moves;
 
-        if (depth as usize) < MAX_DEPTH {
-            let killers = self.killer_moves[depth as usize];
+        let use_continuation = self.selective_search;
+        let killer_index = if use_continuation {
+            usize::from(ply_from_root)
+        } else {
+            usize::from(depth)
+        };
+        if killer_index < MAX_DEPTH {
+            let killers = self.killer_moves[killer_index];
             for &killer in killers.iter().flatten().rev() {
                 if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == killer) {
                     let mv = sorted_moves.remove(pos);
@@ -194,6 +206,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let mut best_move = None;
         let mut best_pv = Vec::new();
         let mut node_type = NodeType::UpperBound;
+        let mut previous_quiet_moves = ArrayVec::<Move, 24>::new();
 
         for (index, (mv, _, gives_check)) in sorted_moves.into_iter().enumerate() {
             let quiet = !in_check
@@ -203,7 +216,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let protected = Some(mv) == tt_best_move
                 || self
                     .killer_moves
-                    .get(depth as usize)
+                    .get(killer_index)
                     .is_some_and(|killers| killers.contains(&Some(mv)));
             if prune
                 && quiet
@@ -277,11 +290,30 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     node_type = NodeType::Exact;
                 }
                 if alpha >= beta {
-                    self.update_killer_moves(depth, mv);
-                    self.move_ordering
-                        .update_history(&mv, position, depth as i32 * 10);
+                    if use_continuation {
+                        if quiet {
+                            self.update_killer_moves(killer_index, mv);
+                            let bonus = (14 * i32::from(depth).pow(2) + 30).min(480);
+                            self.move_ordering
+                                .update_search_history(mv, position, bonus);
+                            for &previous in &previous_quiet_moves {
+                                self.move_ordering.update_search_history(
+                                    previous,
+                                    position,
+                                    -bonus / 2,
+                                );
+                            }
+                        }
+                    } else {
+                        self.update_killer_moves(killer_index, mv);
+                        self.move_ordering
+                            .update_history(&mv, position, i32::from(depth) * 10);
+                    }
                     node_type = NodeType::LowerBound;
                     break;
+                }
+                if use_continuation && quiet {
+                    let _ = previous_quiet_moves.try_push(mv);
                 }
             } else {
                 return None;

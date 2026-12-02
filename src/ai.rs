@@ -22,7 +22,6 @@ pub use parallel::resolve_search_threads;
 pub use qsearch::{QsearchLeafKind, QsearchLeafTrace};
 use shogi_core::Move;
 use shogi_lib::Position;
-use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -79,12 +78,24 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
 
 impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     pub fn new(evaluator: E) -> Self {
+        Self::with_transposition_table(evaluator, None, 0)
+    }
+
+    fn with_transposition_table(
+        evaluator: E,
+        shared_table: Option<Arc<SharedTranspositionTable>>,
+        search_generation: u32,
+    ) -> Self {
         let selective_search = evaluator.prefers_selective_search();
+        let transposition_table = match shared_table {
+            Some(table) => TranspositionTable::Shared(table),
+            None => TranspositionTable::local(selective_search),
+        };
         ShogiAI {
             move_ordering: MoveOrdering::new(),
             evaluator,
             sennichite_detector: GameHistory::new(),
-            transposition_table: TranspositionTable::Local(HashMap::new()),
+            transposition_table,
             killer_moves: [[None; 2]; MAX_DEPTH],
             start_time: None,
             time_limit: None,
@@ -103,7 +114,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             aspiration_fail_highs: 0,
             aspiration_researches: 0,
             observer: None,
-            search_generation: 0,
+            search_generation,
             stop_signal: None,
             eval_context: None,
             null_search: false,
@@ -113,17 +124,6 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             last_pv: Vec::new(),
             last_search_failed: false,
         }
-    }
-
-    fn new_with_shared_tt(
-        evaluator: E,
-        transposition_table: Arc<SharedTranspositionTable>,
-        search_generation: u32,
-    ) -> Self {
-        let mut ai = Self::new(evaluator);
-        ai.transposition_table = TranspositionTable::Shared(transposition_table);
-        ai.search_generation = search_generation;
-        ai
     }
 
     fn begin_eval_context(&mut self, position: &Position) {
@@ -338,14 +338,13 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         self.aspiration_researches += other.aspiration_researches;
     }
 
-    fn update_killer_moves(&mut self, depth: u8, mv: Move) {
-        let d = depth as usize;
-        if d < MAX_DEPTH {
-            if self.killer_moves[d][0] == Some(mv) {
+    fn update_killer_moves(&mut self, index: usize, mv: Move) {
+        if let Some(killers) = self.killer_moves.get_mut(index) {
+            if killers[0] == Some(mv) {
                 return;
             }
-            self.killer_moves[d][1] = self.killer_moves[d][0];
-            self.killer_moves[d][0] = Some(mv);
+            killers[1] = killers[0];
+            killers[0] = Some(mv);
         }
     }
 
@@ -397,7 +396,11 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         mv: Move,
         gives_check: bool,
     ) -> i32 {
-        let mut score = self.move_ordering.score_move(&mv, position);
+        let mut score = if self.selective_search {
+            self.move_ordering.score_with_continuation(&mv, position)
+        } else {
+            self.move_ordering.score_move(&mv, position)
+        };
         if let Move::Normal { promote, .. } = mv {
             if promote {
                 score += 4000;

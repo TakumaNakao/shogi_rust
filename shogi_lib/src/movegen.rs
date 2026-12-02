@@ -119,6 +119,77 @@ impl Position {
             .is_empty()
     }
 
+    /// Material gained in a sequence of captures on one square, assuming
+    /// each side can decline a recapture. Attackers are chosen by their
+    /// material cost. The board is unchanged.
+    pub fn capture_exchange_value(
+        &self,
+        mv: Move,
+        value: impl Fn(PieceKind) -> i32,
+    ) -> Option<i32> {
+        let Move::Normal { from, to, promote } = mv else {
+            return None;
+        };
+        let captured = self.piece_at(to)?.piece_kind();
+        let mover = self.piece_at(from)?.piece_kind();
+        let mut occupant = if promote { mover.promote()? } else { mover };
+        let take_value = |kind: PieceKind| value(kind) + value(kind.unpromote().unwrap_or(kind));
+        let mut gains = [0; 40];
+        gains[0] = take_value(captured) + value(occupant) - value(mover);
+        let mut count = 0;
+        let target = Bitboard::single(to);
+        let mut occupied = self.occupied_bitboard() & !Bitboard::single(from);
+        let mut side = self.side_to_move().flip();
+
+        // The source squares are removed from occupancy as the exchange
+        // proceeds. The moving piece on the target never attacks itself.
+        while occupant != PieceKind::King && count + 1 < gains.len() {
+            let mut next = None;
+            let mut cheapest = i32::MAX;
+            for source in self.attackers_to(side, to, &occupied) & occupied & !target {
+                let kind = self.piece_at(source).unwrap().piece_kind();
+                let best_kind = if PROMOTABLE[source.array_index()][side.array_index()]
+                    || PROMOTABLE[to.array_index()][side.array_index()]
+                {
+                    kind.promote().unwrap_or(kind)
+                } else {
+                    kind
+                };
+                let cost = take_value(kind);
+                if cost >= cheapest {
+                    continue;
+                }
+                let next_occupied = occupied & !Bitboard::single(source);
+                let king = if kind == PieceKind::King {
+                    Some(to)
+                } else {
+                    self.king_position(side)
+                };
+                if let Some(king) = king {
+                    let attacks = self.attackers_to(side.flip(), king, &next_occupied);
+                    if !(attacks & next_occupied & !target).is_empty() {
+                        continue;
+                    }
+                }
+                cheapest = cost;
+                next = Some((best_kind, value(best_kind) - value(kind), next_occupied));
+            }
+            let Some((arriving, promotion_gain, next_occupied)) = next else {
+                break;
+            };
+            count += 1;
+            gains[count] = take_value(occupant) + promotion_gain - gains[count - 1];
+            occupied = next_occupied;
+            occupant = arriving;
+            side = side.flip();
+        }
+        while count > 0 {
+            gains[count - 1] = gains[count - 1].min(-gains[count]);
+            count -= 1;
+        }
+        Some(gains[0])
+    }
+
     pub fn has_legal_evasion(&self) -> bool {
         if !self.in_check() {
             return true;
@@ -583,6 +654,32 @@ mod tests {
     use super::*;
     use shogi_core::PartialPosition;
     use shogi_usi_parser::FromUsi;
+
+    #[test]
+    fn static_exchange_accounts_for_recaptures_and_promotion() {
+        let value = |kind: PieceKind| match kind {
+            PieceKind::Pawn => 100,
+            PieceKind::ProPawn => 400,
+            PieceKind::Silver => 500,
+            PieceKind::Rook => 1000,
+            PieceKind::King => 20000,
+            _ => 0,
+        };
+        let cases = [
+            ("sfen 4k4/9/9/4p4/4R4/9/9/9/4K4 b - 1", "5e5d", 200),
+            ("sfen 4k4/9/5s3/4p4/4R4/9/9/9/4K4 b - 1", "5e5d", -1800),
+            ("sfen 8k/9/4+p4/4P4/9/9/9/9/4K4 b - 1", "5d5c+", 800),
+            ("sfen 5k3/9/5s3/4p4/4R4/9/5R3/9/4K4 b - 1", "5e5d", 200),
+        ];
+        for (sfen, mv, expected) in cases {
+            let position = Position::new(PartialPosition::from_usi(sfen).unwrap());
+            let mv = Move::from_usi(mv).unwrap();
+            assert!(position.legal_moves().contains(&mv));
+            let hash = position.key();
+            assert_eq!(position.capture_exchange_value(mv, value), Some(expected));
+            assert_eq!(position.key(), hash);
+        }
+    }
 
     fn quiescence_reference_moves(pos: &Position) -> ArrayVec<Move, MAX_LEGAL_MOVES> {
         let mut moves = pos.legal_moves();
