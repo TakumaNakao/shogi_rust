@@ -71,6 +71,7 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
     eval_context: Option<EvaluationContext>,
     evaluation_salt: u64,
     null_search: bool,
+    singular_used: u8,
     selective_search: bool,
     static_cache: Box<[Option<(u64, f32)>]>,
     compact_q_table: Box<[qsearch::CompactQEntry]>,
@@ -123,6 +124,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             eval_context: None,
             evaluation_salt: 0,
             null_search: false,
+            singular_used: 0,
             selective_search,
             static_cache: if selective_search {
                 vec![None; 1 << 17].into_boxed_slice()
@@ -358,6 +360,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
 
     pub fn recover_from_search_failure(&mut self, position: &Position) {
         self.null_search = false;
+        self.singular_used = 0;
         self.compact_q_table.fill(qsearch::CompactQEntry::default());
         self.move_ordering.clear();
         self.sennichite_detector.clear();

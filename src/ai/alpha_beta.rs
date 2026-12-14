@@ -136,6 +136,19 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
 
         let in_check = position.in_check();
+        // With no move from a previous iteration, spend one ply less
+        // inside the tree. Keep the full depth for evasions and passes.
+        let depth = if self.selective_search
+            && depth >= 4
+            && tt_best_move.is_none()
+            && !in_check
+            && !self.null_search
+            && ply_from_root >= 2
+        {
+            depth - 1
+        } else {
+            depth
+        };
         let prune = self.selective_search
             && ply_from_root > 1
             && !pv_node
@@ -143,13 +156,14 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             && alpha.abs().max(beta.abs()) < SELECTIVE_SCORE_LIMIT;
         let static_score = prune.then(|| self.raw_search_evaluation(position));
         if let Some(static_score) = static_score {
-            if depth <= 7 && static_score >= beta + 87.0 * f32::from(depth) {
+            if depth <= 7 && static_score >= beta + 64.0 * f32::from(depth) {
                 return Some(((static_score + beta) * 0.5, Vec::new()));
             }
             // Give the opponent a hypothetical move to challenge a static
             // advantage. Use the resulting bound only at this node.
             if !self.null_search && depth >= 3 && static_score >= beta {
-                let reduction = 2 + depth / 4 + u8::from(static_score >= beta + 250.0);
+                let reduction =
+                    2 + depth / 4 + u8::from(static_score >= beta + 250.0) + u8::from(depth >= 5);
                 position.do_null_move();
                 self.null_search = true;
                 let null_result = self.alpha_beta_search_internal(
@@ -236,10 +250,27 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             }
         }
 
-        // A matching table move is searched first at a cut node. If it
-        // cuts off, there is no need to generate or order siblings.
+        // Only a recent exact score or lower bound can justify an
+        // extension. Limit extensions along one path, including evasions.
+        let singular = if self.selective_search
+            && depth >= 6
+            && self.singular_used < 3
+            && !self.null_search
+            && ply_from_root >= 1
+        {
+            tt_entry.filter(|e| {
+                e.node_type != NodeType::UpperBound
+                    && e.best_move.is_some()
+                    && e.depth >= depth - 2
+                    && e.score.abs() < SELECTIVE_SCORE_LIMIT
+                    && self.table_entry_reusable(*e, position)
+            })
+        } else {
+            None
+        };
+        // Defer the table move if we need to compare its alternatives.
         let mut searched_table_move = None;
-        if self.selective_search && !pv_node && !in_check && depth >= 2 {
+        if self.selective_search && !pv_node && !in_check && depth >= 2 && singular.is_none() {
             let legal = |mv| position.is_legal_out_of_check_move(mv);
             let best_table = tt_best_move.filter(|&mv| legal(mv));
             let candidate = if best_table.is_none() && depth >= 3 {
@@ -325,6 +356,11 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             tt_best_move,
         };
         let sorted_moves = self.order_node_moves(position, &moves, &ordering);
+        let extend = if let Some(entry) = singular {
+            self.table_move_is_singular(position, &sorted_moves, entry, depth, ply_from_root)?
+        } else {
+            false
+        };
         let mut best_score = -f32::INFINITY;
         let mut best_move = None;
         let mut best_pv = Vec::new();
@@ -332,7 +368,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let mut node_type = NodeType::UpperBound;
         let mut previous_quiet_moves = ArrayVec::<Move, 24>::new();
         let mut quiet_seen = 0usize;
-        for (index, (mv, _, gives_check)) in sorted_moves.into_iter().enumerate() {
+        for (index, (mv, hist, gives_check)) in sorted_moves.into_iter().enumerate() {
             let quiet = !in_check
                 && !matches!(mv, Move::Normal { promote: true, .. })
                 && position.piece_at(mv.to()).is_none()
@@ -348,23 +384,32 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     .killer_moves
                     .get(killer_index)
                     .is_some_and(|killers| killers.contains(&Some(mv)));
-            if prune
-                && quiet
-                && !protected
-                && depth <= 3
-                && pruning_index >= 4 + usize::from(depth) * usize::from(depth) * 2
-                && best_score > -SELECTIVE_SCORE_LIMIT
-            {
-                continue;
-            }
-            // Try later sacrifices at reduced depth and restore the full
-            // search whenever the reduced probe raises alpha. Never reduce
-            // an evasion, the first move, a table hint or a killer here.
-            // Treat noncapturing, nonpromoting checks and nonchecking
-            // captures or promotions alike. Checking captures and checking
-            // promotions always keep their full depth.
+            // Narrow-window nodes only. Keep at least one move and
+            // preserve table moves, killers, checks and possible escapes.
             let tactical = position.piece_at(mv.to()).is_some()
                 || matches!(mv, Move::Normal { promote: true, .. });
+            if prune
+                && !protected
+                && index > 0
+                && !gives_check
+                && best_score > -SELECTIVE_SCORE_LIMIT
+            {
+                if quiet
+                    && depth <= 6
+                    && (pruning_index >= 2 + usize::from(depth).pow(2)
+                        || static_score.unwrap() + 100.0 + 80.0 * f32::from(depth) < alpha)
+                {
+                    continue;
+                }
+                if depth <= 5
+                    && position.move_exchange_loses(mv, -90 * i32::from(depth), get_piece_value)
+                {
+                    continue;
+                }
+            }
+            // Later captures, promotions or quiet checks may be tried at
+            // reduced depth. Verify at full depth when the probe improves
+            // alpha. Checking captures and checking promotions stay full.
             let reduce_exchange = prune
                 && !self.null_search
                 && !protected
@@ -373,7 +418,17 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 && best_score > -SELECTIVE_SCORE_LIMIT
                 && (gives_check != tactical)
                 && position.move_exchange_loses(mv, -499, get_piece_value);
-            let capture_reduction = u8::from(reduce_exchange);
+            let mut capture_reduction = u8::from(reduce_exchange);
+            if prune
+                && index >= 3
+                && !protected
+                && depth >= 3
+                && best_score > -SELECTIVE_SCORE_LIMIT
+                && (tactical != gives_check)
+            {
+                capture_reduction = 1 + u8::from(reduce_exchange && depth >= 4);
+            }
+            let extension = extend && Some(mv) == tt_best_move;
             let search_result = if searched_table_move
                 .as_ref()
                 .is_some_and(|entry| entry.0 == mv)
@@ -387,7 +442,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 let result = if let Some(score) = self.sennichite_score(position) {
                     Some((score, Vec::new()))
                 } else {
-                    let mut child_depth = depth - 1;
+                    let mut child_depth = depth - 1 + u8::from(extension);
                     let mut child_extension_budget = check_evasion_extension_budget;
                     let mut child_precomputed_moves = None;
                     if depth == 1 && check_evasion_extension_budget > 0 && position.in_check() {
@@ -401,15 +456,20 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     }
                     let child_ply = ply_from_root.saturating_add(1);
                     if self.selective_search {
-                        self.search_selective_child(
+                        self.singular_used += u8::from(extension);
+                        let reply = self.search_selective_child(
                             position,
                             SelectiveChild {
                                 depth,
                                 child_depth,
-                                quiet: quiet && !protected,
+                                quiet: quiet && !protected && hist < 3200,
                                 capture_reduction,
                                 index: if quiet {
-                                    index.min(pruning_index + 3)
+                                    if hist < -1000 {
+                                        index.max(5)
+                                    } else {
+                                        index.min(pruning_index + 3)
+                                    }
                                 } else {
                                     index
                                 },
@@ -420,7 +480,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                             },
                             alpha,
                             beta,
-                        )
+                        );
+                        self.singular_used -= u8::from(extension);
+                        reply
                     } else {
                         self.alpha_beta_search_internal(
                             position,
@@ -490,6 +552,49 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         Some((best_score, final_pv))
     }
 
+    /// Only extend the table move when every alternative fails low at
+    /// reduced depth. Undo the probe even if the search was interrupted.
+    fn table_move_is_singular(
+        &mut self,
+        position: &mut Position,
+        moves: &[(Move, i32, bool)],
+        entry: TranspositionEntry,
+        depth: u8,
+        ply: u16,
+    ) -> Option<bool> {
+        let target = entry.score - 12.0 * f32::from(depth);
+        let trial_depth = (depth - 1) / 2 - 1;
+        let us = position.side_to_move();
+        for &(mv, _, check) in moves {
+            if Some(mv) == entry.best_move {
+                continue;
+            }
+            self.make_move_with_check(position, mv, check);
+            self.sennichite_detector
+                .record_position_after_move(position, us);
+            let trial = if let Some(score) = self.sennichite_score(position) {
+                Some(score)
+            } else {
+                self.alpha_beta_search_internal(
+                    position,
+                    trial_depth,
+                    -target,
+                    1.0 - target,
+                    0,
+                    ply + 1,
+                    None,
+                )
+                .map(|(score, _)| score)
+            };
+            self.sennichite_detector.unrecord_last_position();
+            self.undo_move(position, mv);
+            if -trial? >= target {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn order_node_moves(
         &self,
         position: &Position,
@@ -515,6 +620,17 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             } else {
                 self.search_ordering_score_given_check(position, *mv, gives_check)
             };
+            // Separate sound and losing exchanges before inserting
+            // killers. The table move retains absolute priority.
+            let score = if fast_history && position.piece_at(mv.to()).is_some() {
+                if position.move_exchange_loses(*mv, -50, get_piece_value) {
+                    score / 40 - 2600
+                } else {
+                    score.max(18000)
+                }
+            } else {
+                score
+            };
             scored_moves.push((*mv, score, gives_check));
         }
         scored_moves.sort_unstable_by_key(|a| -a.1);
@@ -525,7 +641,15 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             for &killer in killers.iter().flatten().rev() {
                 if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == killer) {
                     let mv = sorted_moves.remove(pos);
-                    sorted_moves.insert(0, mv);
+                    let k = if fast_history {
+                        sorted_moves
+                            .iter()
+                            .take_while(|(_, v, _)| *v >= 18000)
+                            .count()
+                    } else {
+                        0
+                    };
+                    sorted_moves.insert(k, mv);
                 }
             }
         }

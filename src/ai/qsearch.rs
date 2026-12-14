@@ -396,6 +396,19 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         scored_moves.sort_unstable_by_key(|a| -a.1);
 
         for &(mv, _) in scored_moves.iter() {
+            // Limit costly noncapturing checks only in a narrow window
+            // at the entry to quiescence. Never skip a check evasion.
+            if self.selective_search
+                && !in_check
+                && alpha.abs() < SELECTIVE_SCORE_LIMIT
+                && beta - alpha <= 1.0
+                && quiescence_ply == 0
+                && position.piece_at(mv.to()).is_none()
+                && !matches!(mv, Move::Normal { promote: true, .. })
+                && position.move_exchange_loses(mv, -180, get_piece_value)
+            {
+                continue;
+            }
             if self.selective_search && quiescence_ply >= 1 && alpha.abs() < SELECTIVE_SCORE_LIMIT {
                 if let (Some(static_score), Some(victim)) =
                     (stand_pat_score, position.piece_at(mv.to()))
