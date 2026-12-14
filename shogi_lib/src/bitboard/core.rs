@@ -6,7 +6,6 @@ use shogi_core::Square;
 const VACANT_MASK_VALUE: u128 = 0x0002_0100_4020_1008_0402_0100;
 const VACANT_MASK: Bitboard = unsafe { Bitboard::from_u128_unchecked(VACANT_MASK_VALUE) };
 const BB_1A: Bitboard = Bitboard::single(Square::SQ_1A);
-const BB_9I: Bitboard = Bitboard::single(Square::SQ_9I);
 
 const MASKED_BBS: [Bitboard; Square::NUM + 2] = {
     let mask = 0x0003_ffff_7fff_ffff_ffff_ffff;
@@ -25,8 +24,12 @@ const MASKED_BBS: [Bitboard; Square::NUM + 2] = {
 /// * `mask` - The potential attacks
 #[inline(always)]
 fn sliding_positive(bb: &Bitboard, mask: &Bitboard) -> Bitboard {
-    let tz = (*bb & mask | BB_9I).to_u128().trailing_zeros();
-    *mask & MASKED_BBS[tz as usize + 1]
+    let ray = mask.to_u128();
+    let occupied = bb.to_u128() & ray;
+    let first = occupied.isolate_lowest_one();
+    // A zero blocker produces an all-ones prefix. The ray removes unused bits.
+    let attack = ray & (first | first.wrapping_sub(1));
+    unsafe { Bitboard::from_u128_unchecked(attack) }
 }
 
 /// # Arguments

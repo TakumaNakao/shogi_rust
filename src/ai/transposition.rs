@@ -107,10 +107,13 @@ impl ClusteredTranspositionTable {
         let cluster = &mut self.clusters[index];
         for (key, old) in cluster.iter_mut().flatten() {
             if *key == hash {
-                if entry.node_type == NodeType::Exact
-                    || entry.depth.saturating_add(2) >= old.depth
-                    || entry.generation.wrapping_sub(old.generation) > 1
-                {
+                // An exact result is worth four further plies. Age the old
+                // entry by two plies per generation, even on a matching key.
+                let worth = |node: TranspositionEntry| {
+                    i32::from(node.depth) + 4 * i32::from(node.node_type == NodeType::Exact)
+                };
+                let age = entry.generation.wrapping_sub(old.generation).min(12);
+                if worth(entry) + 2 * age as i32 >= worth(*old) {
                     *old = entry;
                 }
                 return;

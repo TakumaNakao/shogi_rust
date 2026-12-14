@@ -23,17 +23,26 @@ pub struct HistoryEntry {
 
 const REPETITION_BUCKETS: usize = 1024;
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RepetitionBucket {
+    count: usize,
+    // Store one-based indexes so an empty bucket can be represented by zero.
+    latest: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct GameHistory {
     entries: Vec<HistoryEntry>,
-    repetition_candidates: Box<[u32; REPETITION_BUCKETS]>,
+    previous_in_bucket: Vec<usize>,
+    buckets: Box<[RepetitionBucket; REPETITION_BUCKETS]>,
 }
 
 impl Default for GameHistory {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            repetition_candidates: Box::new([0; REPETITION_BUCKETS]),
+            previous_in_bucket: Vec::new(),
+            buckets: Box::new([RepetitionBucket::default(); REPETITION_BUCKETS]),
         }
     }
 }
@@ -80,13 +89,21 @@ impl GameHistory {
     }
 
     fn push(&mut self, entry: HistoryEntry) {
-        self.repetition_candidates[Self::repetition_bucket(entry.key)] += 1;
+        let bucket = &mut self.buckets[Self::repetition_bucket(entry.key)];
+        self.previous_in_bucket.push(bucket.latest);
         self.entries.push(entry);
+        bucket.latest = self.entries.len();
+        bucket.count += 1;
     }
 
     pub fn unrecord_last_position(&mut self) {
         if let Some(entry) = self.entries.pop() {
-            self.repetition_candidates[Self::repetition_bucket(entry.key)] -= 1;
+            let bucket = &mut self.buckets[Self::repetition_bucket(entry.key)];
+            bucket.latest = self
+                .previous_in_bucket
+                .pop()
+                .expect("every history entry has a bucket link");
+            bucket.count -= 1;
         }
     }
 
@@ -96,22 +113,17 @@ impl GameHistory {
     }
 
     pub fn get_position_count(&self, position: &Position) -> u32 {
-        let target_key = PositionHasher::calculate_hash(position);
-        let side_to_move = position.side_to_move();
-        let candidates = self.repetition_candidates[Self::repetition_bucket(target_key)];
-        if candidates == 0 {
-            return 0;
-        }
-        self.entries
-            .iter()
-            .filter(|entry| entry.key == target_key && entry.side_to_move == side_to_move)
+        self.occurrences(position.key(), position.side_to_move())
             .count() as u32
     }
 
     pub(crate) fn has_prior_occurrence(&self, position: &Position) -> bool {
         let key = position.key();
-        self.repetition_candidates[Self::repetition_bucket(key)] > 1
-            && self.get_position_count(position) > 1
+        self.buckets[Self::repetition_bucket(key)].count > 1
+            && self
+                .occurrences(key, position.side_to_move())
+                .nth(1)
+                .is_some()
     }
 
     pub fn adjudicate(&self, position: &Position) -> SennichiteStatus {
@@ -134,7 +146,8 @@ impl GameHistory {
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.repetition_candidates.fill(0);
+        self.previous_in_bucket.clear();
+        self.buckets.fill(RepetitionBucket::default());
     }
 
     pub fn len(&self) -> usize {
@@ -149,33 +162,26 @@ impl GameHistory {
         &self.entries
     }
 
-    fn adjudicate_key(&self, target_key: u64, side_to_move: Color) -> SennichiteStatus {
-        // Every exact repetition shares a bucket. Collisions only cause an
-        // unnecessary scan, and the exact keys below decide the result.
-        if self.repetition_candidates[Self::repetition_bucket(target_key)] < 4 {
-            return SennichiteStatus::None;
-        }
-        let mut occurrence_count = 0;
-        let mut start = None;
-        let Some(end) = self
-            .entries
-            .iter()
-            .rposition(|entry| entry.key == target_key && entry.side_to_move == side_to_move)
-        else {
-            return SennichiteStatus::None;
-        };
-        for index in (0..=end).rev().step_by(2) {
-            let entry = &self.entries[index];
-            debug_assert_eq!(entry.side_to_move, side_to_move);
-            if entry.key == target_key {
-                occurrence_count += 1;
-                if occurrence_count == 4 {
-                    start = Some(index);
-                    break;
+    fn occurrences(&self, key: u64, side: Color) -> impl Iterator<Item = usize> + '_ {
+        let mut cursor = self.buckets[Self::repetition_bucket(key)].latest;
+        std::iter::from_fn(move || {
+            while let Some(index) = cursor.checked_sub(1) {
+                let entry = self.entries[index];
+                cursor = self.previous_in_bucket[index];
+                if entry.key == key && entry.side_to_move == side {
+                    return Some(index);
                 }
             }
+            None
+        })
+    }
+
+    fn adjudicate_key(&self, target_key: u64, side_to_move: Color) -> SennichiteStatus {
+        if self.buckets[Self::repetition_bucket(target_key)].count < 4 {
+            return SennichiteStatus::None;
         }
-        let Some(start) = start else {
+        let mut occurrences = self.occurrences(target_key, side_to_move);
+        let (Some(end), Some(start)) = (occurrences.next(), occurrences.nth(2)) else {
             return SennichiteStatus::None;
         };
         let interval = &self.entries[start + 1..=end];
@@ -420,7 +426,9 @@ mod tests {
         );
         history.clear();
         assert!(history.is_empty());
-        assert_eq!(history.repetition_candidates[1], 0);
+        assert_eq!(history.buckets[1].count, 0);
+        assert_eq!(history.buckets[1].latest, 0);
+        assert!(history.previous_in_bucket.is_empty());
     }
 
     #[test]

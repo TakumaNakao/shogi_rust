@@ -1,11 +1,16 @@
 use super::*;
 
 const NULL_MOVE_HASH_SALT: u64 = 0xCF4D_CE35_ADA7_6C59;
+struct MoveSort {
+    killer_index: usize,
+    tt_best_move: Option<Move>,
+}
 
 struct SelectiveChild {
     depth: u8,
     child_depth: u8,
     quiet: bool,
+    capture_reduction: u8,
     index: usize,
     pv_node: bool,
     child_extension_budget: u8,
@@ -94,7 +99,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         self.nodes_searched += 1;
 
         // Hypothetical passes have a separate table namespace.
-        let hash = PositionHasher::calculate_hash(position)
+        let hash = self.cache_position_key(position)
             ^ if self.null_search {
                 NULL_MOVE_HASH_SALT
             } else {
@@ -104,13 +109,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let tt_best_move = tt_entry.and_then(|entry| entry.best_move);
         let pv_node = beta - alpha > 1.0;
         if let Some(entry) = tt_entry {
-            let age = self.search_generation.wrapping_sub(entry.generation);
-            let reusable = age == 0
-                || (self.selective_search
-                    && age <= 2
-                    && !self.null_search
-                    && !self.sennichite_detector.has_prior_occurrence(position));
-            if reusable && entry.depth >= depth {
+            if entry.depth >= depth && self.table_entry_reusable(entry, position) {
                 let tt_score = score_from_tt(entry.score, ply_from_root);
                 let cutoff = match entry.node_type {
                     NodeType::Exact => true,
@@ -126,7 +125,12 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     }
                 };
                 if cutoff {
-                    return Some((tt_score, entry.best_move.map_or(Vec::new(), |m| vec![m])));
+                    let pv = if pv_node || !self.selective_search {
+                        entry.best_move.map_or(Vec::new(), |m| vec![m])
+                    } else {
+                        Vec::new()
+                    };
+                    return Some((tt_score, pv));
                 }
             }
         }
@@ -137,9 +141,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             && !pv_node
             && !in_check
             && alpha.abs().max(beta.abs()) < SELECTIVE_SCORE_LIMIT;
-        if prune {
-            let static_score = self.evaluate_position(position);
-            if depth <= 6 && static_score >= beta + 110.0 * f32::from(depth) {
+        let static_score = prune.then(|| self.raw_search_evaluation(position));
+        if let Some(static_score) = static_score {
+            if depth <= 7 && static_score >= beta + 87.0 * f32::from(depth) {
                 return Some(((static_score + beta) * 0.5, Vec::new()));
             }
             // Give the opponent a hypothetical move to challenge a static
@@ -166,19 +170,145 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             }
         }
 
-        let moves = precomputed_moves.unwrap_or_else(|| position.legal_moves());
-        if moves.is_empty() {
-            return Some((mate_loss_score(ply_from_root), Vec::new()));
+        if depth >= 5 && !self.null_search {
+            if let Some(eval) = static_score.filter(|eval| *eval > beta - 165.0) {
+                let cutoff = beta + 125.0;
+                let (moves, _) = position.legal_capture_moves_with_generated_count();
+                let mut plausible = moves
+                    .iter()
+                    .copied()
+                    .filter_map(|mv| {
+                        let victim = position.piece_at(mv.to())?;
+                        let value = get_piece_value(victim.piece_kind());
+                        (value >= 300 && eval + f32::from(value as i16) > cutoff)
+                            .then_some((mv, value))
+                    })
+                    .collect::<Vec<_>>();
+                plausible.sort_unstable_by_key(|&(_, value)| -value);
+                for (mv, _) in plausible.into_iter().take(2) {
+                    if position.capture_exchange_at_least(mv, 40, get_piece_value) != Some(true) {
+                        continue;
+                    }
+                    let moved_by = position.side_to_move();
+                    self.make_move(position, mv);
+                    self.sennichite_detector
+                        .record_position_after_move(position, moved_by);
+                    let trial = if let Some(score) = self.sennichite_score(position) {
+                        Some((score, Vec::new()))
+                    } else {
+                        self.quiescence_search_internal(
+                            position,
+                            -cutoff,
+                            -cutoff + 1.0,
+                            ply_from_root + 1,
+                            0,
+                            None,
+                        )
+                    };
+                    let verified = match trial {
+                        Some((score, _)) if -score >= cutoff => self.alpha_beta_search_internal(
+                            position,
+                            depth - 4,
+                            -cutoff,
+                            -cutoff + 1.0,
+                            0,
+                            ply_from_root + 1,
+                            None,
+                        ),
+                        Some(result) => Some(result),
+                        None => None,
+                    };
+                    self.sennichite_detector.unrecord_last_position();
+                    self.undo_move(position, mv);
+                    let (score, _) = verified?;
+                    if -score >= cutoff && score.abs() < SELECTIVE_SCORE_LIMIT {
+                        self.save_table_entry(
+                            hash,
+                            -score,
+                            ply_from_root,
+                            depth - 3,
+                            NodeType::LowerBound,
+                            Some(mv),
+                        );
+                        return Some((-score, Vec::new()));
+                    }
+                }
+            }
         }
 
-        let mut scored_moves = Vec::with_capacity(moves.len());
-        for mv in moves.iter() {
-            let gives_check = position.is_check_move(*mv);
-            let score = self.search_ordering_score_given_check(position, *mv, gives_check);
-            scored_moves.push((*mv, score, gives_check));
+        // A matching table move is searched first at a cut node. If it
+        // cuts off, there is no need to generate or order siblings.
+        let mut searched_table_move = None;
+        if self.selective_search && !pv_node && !in_check && depth >= 2 {
+            let legal = |mv| position.is_legal_out_of_check_move(mv);
+            let best_table = tt_best_move.filter(|&mv| legal(mv));
+            let candidate = if best_table.is_none() && depth >= 3 {
+                self.killer_moves
+                    .get(usize::from(ply_from_root))
+                    .and_then(|killers| killers.iter().flatten().copied().find(|&mv| legal(mv)))
+                    .or_else(|| {
+                        let (moves, _) = position.legal_capture_moves_with_generated_count();
+                        moves
+                            .iter()
+                            .copied()
+                            .filter(|&mv| {
+                                position.capture_exchange_at_least(mv, 200, get_piece_value)
+                                    == Some(true)
+                            })
+                            .max_by_key(|&mv| self.search_ordering_score(position, mv))
+                    })
+            } else {
+                best_table
+            };
+            if let Some(mv) = candidate {
+                let gives_check = position.is_check_move(mv);
+                if !gives_check {
+                    let quiet = position.piece_at(mv.to()).is_none()
+                        && !matches!(mv, Move::Normal { promote: true, .. });
+                    let moved_by = position.side_to_move();
+                    self.make_move(position, mv);
+                    self.sennichite_detector
+                        .record_position_after_move(position, moved_by);
+                    let result = if let Some(score) = self.sennichite_score(position) {
+                        Some((score, Vec::new()))
+                    } else {
+                        self.alpha_beta_search_internal(
+                            position,
+                            depth - 1,
+                            -beta,
+                            -alpha,
+                            check_evasion_extension_budget,
+                            ply_from_root + 1,
+                            None,
+                        )
+                    };
+                    self.sennichite_detector.unrecord_last_position();
+                    self.undo_move(position, mv);
+                    let (score, pv) = result?;
+                    if -score >= beta {
+                        if quiet {
+                            self.update_quiet_cutoff(
+                                mv,
+                                position,
+                                depth,
+                                usize::from(ply_from_root),
+                                &[],
+                            );
+                        }
+                        self.save_table_entry(
+                            hash,
+                            -score,
+                            ply_from_root,
+                            depth,
+                            NodeType::LowerBound,
+                            Some(mv),
+                        );
+                        return Some((-score, pv));
+                    }
+                    searched_table_move = Some((mv, score, pv));
+                }
+            }
         }
-        scored_moves.sort_unstable_by_key(|a| -a.1);
-        let mut sorted_moves = scored_moves;
 
         let use_continuation = self.selective_search;
         let killer_index = if use_continuation {
@@ -186,33 +316,33 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         } else {
             usize::from(depth)
         };
-        if killer_index < MAX_DEPTH {
-            let killers = self.killer_moves[killer_index];
-            for &killer in killers.iter().flatten().rev() {
-                if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == killer) {
-                    let mv = sorted_moves.remove(pos);
-                    sorted_moves.insert(0, mv);
-                }
-            }
+        let moves = precomputed_moves.unwrap_or_else(|| position.legal_moves());
+        if moves.is_empty() {
+            return Some((mate_loss_score(ply_from_root), Vec::new()));
         }
-        if let Some(tt_move) = tt_best_move {
-            if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == tt_move) {
-                let mv = sorted_moves.remove(pos);
-                sorted_moves.insert(0, mv);
-            }
-        }
-
+        let ordering = MoveSort {
+            killer_index,
+            tt_best_move,
+        };
+        let sorted_moves = self.order_node_moves(position, &moves, &ordering);
         let mut best_score = -f32::INFINITY;
         let mut best_move = None;
         let mut best_pv = Vec::new();
+        let keep_pv = pv_node || !self.selective_search;
         let mut node_type = NodeType::UpperBound;
         let mut previous_quiet_moves = ArrayVec::<Move, 24>::new();
-
+        let mut quiet_seen = 0usize;
         for (index, (mv, _, gives_check)) in sorted_moves.into_iter().enumerate() {
             let quiet = !in_check
                 && !matches!(mv, Move::Normal { promote: true, .. })
                 && position.piece_at(mv.to()).is_none()
                 && !gives_check;
+            quiet_seen += usize::from(quiet);
+            let pruning_index = if quiet {
+                quiet_seen.saturating_sub(1)
+            } else {
+                index
+            };
             let protected = Some(mv) == tt_best_move
                 || self
                     .killer_moves
@@ -222,68 +352,100 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 && quiet
                 && !protected
                 && depth <= 3
-                && index >= 4 + usize::from(depth) * usize::from(depth) * 2
+                && pruning_index >= 4 + usize::from(depth) * usize::from(depth) * 2
                 && best_score > -SELECTIVE_SCORE_LIMIT
             {
                 continue;
             }
-            let moved_by = position.side_to_move();
-            self.make_move(position, mv);
-            self.sennichite_detector
-                .record_position_after_move(position, moved_by);
-            let search_result = if let Some(score) = self.sennichite_score(position) {
-                Some((score, Vec::new()))
+            // Try later sacrifices at reduced depth and restore the full
+            // search whenever the reduced probe raises alpha. Never reduce
+            // an evasion, the first move, a table hint or a killer here.
+            // Treat noncapturing, nonpromoting checks and nonchecking
+            // captures or promotions alike. Checking captures and checking
+            // promotions always keep their full depth.
+            let tactical = position.piece_at(mv.to()).is_some()
+                || matches!(mv, Move::Normal { promote: true, .. });
+            let reduce_exchange = prune
+                && !self.null_search
+                && !protected
+                && index > 0
+                && depth >= 2
+                && best_score > -SELECTIVE_SCORE_LIMIT
+                && (gives_check != tactical)
+                && position.move_exchange_loses(mv, -499, get_piece_value);
+            let capture_reduction = u8::from(reduce_exchange);
+            let search_result = if searched_table_move
+                .as_ref()
+                .is_some_and(|entry| entry.0 == mv)
+            {
+                searched_table_move.take().map(|(_, score, pv)| (score, pv))
             } else {
-                let mut child_depth = depth - 1;
-                let mut child_extension_budget = check_evasion_extension_budget;
-                let mut child_precomputed_moves = None;
-                if depth == 1 && check_evasion_extension_budget > 0 && position.in_check() {
-                    let child_moves = position.legal_moves();
-                    if child_moves.len() <= CHECK_EVASION_EXTENSION_MAX_REPLIES {
-                        child_depth = 1;
-                        child_extension_budget -= 1;
-                        self.check_evasion_extensions += 1;
+                let moved_by = position.side_to_move();
+                self.make_move_with_check(position, mv, gives_check);
+                self.sennichite_detector
+                    .record_position_after_move(position, moved_by);
+                let result = if let Some(score) = self.sennichite_score(position) {
+                    Some((score, Vec::new()))
+                } else {
+                    let mut child_depth = depth - 1;
+                    let mut child_extension_budget = check_evasion_extension_budget;
+                    let mut child_precomputed_moves = None;
+                    if depth == 1 && check_evasion_extension_budget > 0 && position.in_check() {
+                        let child_moves = position.legal_moves();
+                        if child_moves.len() <= CHECK_EVASION_EXTENSION_MAX_REPLIES {
+                            child_depth = depth;
+                            child_extension_budget -= 1;
+                            self.check_evasion_extensions += 1;
+                        }
+                        child_precomputed_moves = Some(child_moves);
                     }
-                    child_precomputed_moves = Some(child_moves);
-                }
-                let child_ply = ply_from_root.saturating_add(1);
-                if self.selective_search {
-                    self.search_selective_child(
-                        position,
-                        SelectiveChild {
-                            depth,
+                    let child_ply = ply_from_root.saturating_add(1);
+                    if self.selective_search {
+                        self.search_selective_child(
+                            position,
+                            SelectiveChild {
+                                depth,
+                                child_depth,
+                                quiet: quiet && !protected,
+                                capture_reduction,
+                                index: if quiet {
+                                    index.min(pruning_index + 3)
+                                } else {
+                                    index
+                                },
+                                pv_node,
+                                child_extension_budget,
+                                child_ply,
+                                child_precomputed_moves,
+                            },
+                            alpha,
+                            beta,
+                        )
+                    } else {
+                        self.alpha_beta_search_internal(
+                            position,
                             child_depth,
-                            quiet: quiet && !protected,
-                            index,
-                            pv_node,
+                            -beta,
+                            -alpha,
                             child_extension_budget,
                             child_ply,
                             child_precomputed_moves,
-                        },
-                        alpha,
-                        beta,
-                    )
-                } else {
-                    self.alpha_beta_search_internal(
-                        position,
-                        child_depth,
-                        -beta,
-                        -alpha,
-                        child_extension_budget,
-                        child_ply,
-                        child_precomputed_moves,
-                    )
-                }
+                        )
+                    }
+                };
+                self.sennichite_detector.unrecord_last_position();
+                self.undo_move(position, mv);
+                result
             };
-            self.sennichite_detector.unrecord_last_position();
-            self.undo_move(position, mv);
 
             if let Some((score, pv)) = search_result {
                 let current_score = -score;
                 if current_score > best_score {
                     best_score = current_score;
                     best_move = Some(mv);
-                    best_pv = pv;
+                    if keep_pv {
+                        best_pv = pv;
+                    }
                 }
                 if best_score > alpha {
                     alpha = best_score;
@@ -292,17 +454,13 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 if alpha >= beta {
                     if use_continuation {
                         if quiet {
-                            self.update_killer_moves(killer_index, mv);
-                            let bonus = (14 * i32::from(depth).pow(2) + 30).min(480);
-                            self.move_ordering
-                                .update_search_history(mv, position, bonus);
-                            for &previous in &previous_quiet_moves {
-                                self.move_ordering.update_search_history(
-                                    previous,
-                                    position,
-                                    -bonus / 2,
-                                );
-                            }
+                            self.update_quiet_cutoff(
+                                mv,
+                                position,
+                                depth,
+                                killer_index,
+                                &previous_quiet_moves,
+                            );
                         }
                     } else {
                         self.update_killer_moves(killer_index, mv);
@@ -321,16 +479,111 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
 
         let mut final_pv = Vec::new();
-        if let Some(best_move) = best_move {
-            final_pv.push(best_move);
-            final_pv.extend(best_pv);
+        if keep_pv {
+            if let Some(best_move) = best_move {
+                final_pv.push(best_move);
+                final_pv.extend(best_pv);
+            }
         }
 
-        if !is_history_dependent_score(best_score) {
+        self.save_table_entry(hash, best_score, ply_from_root, depth, node_type, best_move);
+        Some((best_score, final_pv))
+    }
+
+    fn order_node_moves(
+        &self,
+        position: &Position,
+        moves: &[Move],
+        ordering: &MoveSort,
+    ) -> Vec<(Move, i32, bool)> {
+        let MoveSort {
+            killer_index,
+            tt_best_move,
+        } = *ordering;
+        let fast_history = self.selective_search;
+        let previous = if fast_history {
+            self.move_ordering.node_continuation_key(position)
+        } else {
+            None
+        };
+        let mut scored_moves = Vec::with_capacity(moves.len());
+        for mv in moves.iter() {
+            let gives_check = position.is_check_move(*mv);
+            let score = if fast_history {
+                let (base, exchange) = self.move_ordering.score_node_move(*mv, position, previous);
+                self.finish_ordering_score(*mv, gives_check, base, exchange)
+            } else {
+                self.search_ordering_score_given_check(position, *mv, gives_check)
+            };
+            scored_moves.push((*mv, score, gives_check));
+        }
+        scored_moves.sort_unstable_by_key(|a| -a.1);
+        let mut sorted_moves = scored_moves;
+
+        if killer_index < MAX_DEPTH {
+            let killers = self.killer_moves[killer_index];
+            for &killer in killers.iter().flatten().rev() {
+                if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == killer) {
+                    let mv = sorted_moves.remove(pos);
+                    sorted_moves.insert(0, mv);
+                }
+            }
+        }
+        if let Some(tt_move) = tt_best_move {
+            if let Some(pos) = sorted_moves.iter().position(|&(m, _, _)| m == tt_move) {
+                let mv = sorted_moves.remove(pos);
+                sorted_moves.insert(0, mv);
+            }
+        }
+
+        sorted_moves
+    }
+
+    pub(super) fn table_entry_reusable(
+        &self,
+        entry: TranspositionEntry,
+        position: &Position,
+    ) -> bool {
+        let age = self.search_generation.wrapping_sub(entry.generation);
+        age == 0
+            || (self.selective_search
+                && age <= 2
+                && !self.null_search
+                && !self.sennichite_detector.has_prior_occurrence(position))
+    }
+
+    fn update_quiet_cutoff(
+        &mut self,
+        mv: Move,
+        position: &Position,
+        depth: u8,
+        killer_index: usize,
+        previous_quiet_moves: &[Move],
+    ) {
+        self.update_killer_moves(killer_index, mv);
+        let bonus = (14 * i32::from(depth).pow(2) + 30).min(480);
+        self.move_ordering
+            .update_search_history(mv, position, bonus);
+        for &previous in previous_quiet_moves {
+            self.move_ordering
+                .update_search_history(previous, position, -bonus / 2);
+        }
+    }
+
+    fn save_table_entry(
+        &mut self,
+        hash: u64,
+        score: f32,
+        ply: u16,
+        depth: u8,
+        node_type: NodeType,
+        best_move: Option<Move>,
+    ) {
+        if !is_history_dependent_score(score) {
             self.transposition_table.insert(
                 hash,
                 TranspositionEntry {
-                    score: score_to_tt(best_score, ply_from_root),
+                    score: score_to_tt(score, ply),
                     depth,
                     node_type,
                     best_move,
@@ -338,7 +591,6 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 },
             );
         }
-        Some((best_score, final_pv))
     }
 
     fn search_selective_child(
@@ -352,6 +604,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             depth,
             child_depth,
             quiet,
+            capture_reduction,
             index,
             pv_node,
             child_extension_budget,
@@ -365,7 +618,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let reduction = growth.saturating_sub(2 + u32::from(pv_node)) as u8;
             reduction.clamp(1, child_depth)
         } else {
-            0
+            capture_reduction
         };
         if reduction != 0 {
             let reduced = self.alpha_beta_search_internal(
@@ -377,8 +630,25 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 child_ply,
                 None,
             )?;
-            if -reduced.0 <= alpha {
+            let reduced_score = -reduced.0;
+            let intermediate =
+                reduction >= 3 && depth >= 7 && reduced_score.abs() < SELECTIVE_SCORE_LIMIT;
+            if reduced_score <= alpha {
                 return Some(reduced);
+            }
+            if intermediate {
+                let verified = self.alpha_beta_search_internal(
+                    position,
+                    child_depth - reduction / 2,
+                    -alpha - 1.0,
+                    -alpha,
+                    child_extension_budget,
+                    child_ply,
+                    None,
+                )?;
+                if -verified.0 <= alpha {
+                    return Some(verified);
+                }
             }
         }
         if narrow {

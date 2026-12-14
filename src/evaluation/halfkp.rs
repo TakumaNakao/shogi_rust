@@ -8,10 +8,11 @@ use super::features::{
 };
 use super::kernels::halfkp_avx2_available;
 #[cfg(target_arch = "x86_64")]
-use super::kernels::{accumulate_rows_avx2, apply_feature_rows_avx2};
+use super::kernels::{accumulate_rows_avx2, apply_feature_rows_avx2, transform_rows_avx2};
 use anyhow::Result;
 use shogi_core::{Color, Move, Piece, PieceKind, Square};
 use shogi_lib::Position;
+use std::cell::RefCell;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,7 @@ pub struct HalfKpModel {
     pub(super) out_w: [f32; HALFKP_HIDDEN * 2 + 1],
     pub(super) out_b: f32,
     pub(super) use_avx2: bool,
+    pub(super) row_major_avx2: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,13 +39,21 @@ pub struct HalfKpAccumulator {
 pub struct HalfKpSearchContext {
     pub(super) frames: Vec<HalfKpFrame>,
     pub(super) ply: usize,
+    pub(crate) uses_midgame_model: bool,
     pending: Option<HalfKpPendingMove>,
+    deferred_child: Option<RefCell<DeferredChild>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HalfKpFrame {
     pub(super) black: HalfKpAccumulator,
     pub(super) white: HalfKpAccumulator,
+}
+
+#[derive(Clone)]
+struct DeferredChild {
+    frames: Vec<HalfKpFrame>,
+    update: Option<HalfKpPendingMove>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +81,7 @@ impl HalfKpModel {
             out_w: flat.out_w,
             out_b: flat.out_b,
             use_avx2: halfkp_avx2_available(),
+            row_major_avx2: false,
         })
     }
 
@@ -79,12 +90,21 @@ impl HalfKpModel {
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             unsafe {
-                accumulate_rows_avx2(
-                    &mut acc,
-                    &self.hidden_b,
-                    &self.feature_emb,
-                    &features.features,
-                );
+                if self.row_major_avx2 {
+                    acc = transform_rows_avx2(
+                        &self.hidden_b,
+                        &self.feature_emb,
+                        &[],
+                        &features.features,
+                    );
+                } else {
+                    accumulate_rows_avx2(
+                        &mut acc,
+                        &self.hidden_b,
+                        &self.feature_emb,
+                        &features.features,
+                    );
+                }
             }
             return acc;
         }
@@ -107,16 +127,36 @@ impl HalfKpModel {
     }
 
     pub fn begin_search_context(&self, pos: &Position) -> Option<HalfKpSearchContext> {
+        self.begin_context(pos, false)
+    }
+
+    pub(super) fn begin_context(
+        &self,
+        pos: &Position,
+        defer_child: bool,
+    ) -> Option<HalfKpSearchContext> {
         let black_features = extract_halfkp_features_fixed(pos, Color::Black)?;
         let white_features = extract_halfkp_features_fixed(pos, Color::White)?;
         let black = self.accumulator_from_fixed(&black_features, Color::Black);
         let white = self.accumulator_from_fixed(&white_features, Color::White);
         let mut frames = Vec::with_capacity(128);
         frames.push(HalfKpFrame { black, white });
+        // Most cutoffs need no network evaluation. Delay the child update until
+        // either an evaluation or a grandchild actually needs this position.
+        let deferred_child = if defer_child {
+            Some(RefCell::new(DeferredChild {
+                frames: std::mem::take(&mut frames),
+                update: None,
+            }))
+        } else {
+            None
+        };
         Some(HalfKpSearchContext {
             frames,
             ply: 0,
+            uses_midgame_model: false,
             pending: None,
+            deferred_child,
         })
     }
 
@@ -144,12 +184,12 @@ impl HalfKpModel {
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             unsafe {
-                accumulate_rows_avx2(
-                    &mut hidden,
-                    &self.hidden_b,
-                    &self.feature_emb,
-                    &features.features[..features.len],
-                );
+                let active = &features.features[..features.len];
+                if self.row_major_avx2 {
+                    hidden = transform_rows_avx2(&self.hidden_b, &self.feature_emb, &[], active);
+                } else {
+                    accumulate_rows_avx2(&mut hidden, &self.hidden_b, &self.feature_emb, active);
+                }
             }
         } else {
             for &feature in &features.features[..features.len] {
@@ -176,6 +216,9 @@ impl HalfKpModel {
     }
 
     pub fn prepare_search_context(&self, ctx: &mut HalfKpSearchContext, pos: &Position, mv: Move) {
+        if let Some(deferred) = ctx.deferred_child.as_mut() {
+            self.materialize_deferred(deferred.get_mut(), ctx.ply, pos);
+        }
         let (moved, captured, hand_index) = match mv {
             Move::Normal { from, to, .. } => {
                 let moved = pos.piece_at(from);
@@ -206,6 +249,11 @@ impl HalfKpModel {
         let Some(pending) = ctx.pending.take() else {
             return;
         };
+        if let Some(deferred) = ctx.deferred_child.as_mut() {
+            ctx.ply += 1;
+            deferred.get_mut().update = Some(pending);
+            return;
+        }
         let parent = ctx.frames[ctx.ply];
         let mut child = parent;
         Self::apply_move_to_accumulator(self, &mut child.black, &pending, pos);
@@ -218,6 +266,20 @@ impl HalfKpModel {
         }
     }
 
+    fn materialize_deferred(&self, deferred: &mut DeferredChild, ply: usize, position: &Position) {
+        let Some(pending) = deferred.update.take() else {
+            return;
+        };
+        let mut frame = deferred.frames[ply - 1];
+        self.apply_move_to_accumulator(&mut frame.black, &pending, position);
+        self.apply_move_to_accumulator(&mut frame.white, &pending, position);
+        if ply == deferred.frames.len() {
+            deferred.frames.push(frame);
+        } else {
+            deferred.frames[ply] = frame;
+        }
+    }
+
     fn apply_move_to_accumulator(
         &self,
         acc: &mut HalfKpAccumulator,
@@ -225,13 +287,23 @@ impl HalfKpModel {
         after: &Position,
     ) {
         let Some(moved) = pending.moved else { return };
-        if let Move::Normal { from, to, .. } = pending.mv {
-            if moved.piece_kind() == PieceKind::King && moved.color() == acc.perspective {
-                if let Some(refreshed) = self.accumulator_for_position(after, acc.perspective) {
-                    *acc = refreshed;
-                }
-                return;
+        if moved.piece_kind() == PieceKind::King && moved.color() == acc.perspective {
+            if let Some(refreshed) = self.accumulator_for_position(after, acc.perspective) {
+                *acc = refreshed;
             }
+            return;
+        }
+        self.apply_pending_rows(acc, pending, after.piece_at(pending.mv.to()));
+    }
+
+    fn apply_pending_rows(
+        &self,
+        acc: &mut HalfKpAccumulator,
+        pending: &HalfKpPendingMove,
+        after_piece: Option<Piece>,
+    ) {
+        let Some(moved) = pending.moved else { return };
+        if let Move::Normal { from, to, .. } = pending.mv {
             let mut removed = [0usize; 2];
             let mut removed_len = 0;
             if let Some(row) = self.piece_row(acc, moved, Some(from), 0) {
@@ -246,7 +318,6 @@ impl HalfKpModel {
             }
             let mut added = [0usize; 2];
             let mut added_len = 0;
-            let after_piece = after.piece_at(to);
             if let Some(after_piece) = after_piece {
                 if let Some(row) = self.piece_row(acc, after_piece, Some(to), 0) {
                     added[added_len] = row;
@@ -289,8 +360,7 @@ impl HalfKpModel {
                 })
                 .unwrap_or(0);
             let mut added = [0usize; 1];
-            let added_len = after
-                .piece_at(to)
+            let added_len = after_piece
                 .and_then(|after_piece| self.piece_row(acc, after_piece, Some(to), 0))
                 .map(|row| {
                     added[0] = row;
@@ -319,15 +389,20 @@ impl HalfKpModel {
     }
 
     fn apply_feature_rows(&self, acc: &mut HalfKpAccumulator, removed: &[usize], added: &[usize]) {
-        let mut hidden = acc.hidden;
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
-            unsafe {
-                apply_feature_rows_avx2(&mut hidden, &self.feature_emb, removed, added);
-            }
-            acc.hidden = hidden;
+            acc.hidden = unsafe {
+                if self.row_major_avx2 {
+                    transform_rows_avx2(&acc.hidden, &self.feature_emb, removed, added)
+                } else {
+                    let mut hidden = acc.hidden;
+                    apply_feature_rows_avx2(&mut hidden, &self.feature_emb, removed, added);
+                    hidden
+                }
+            };
             return;
         }
+        let mut hidden = acc.hidden;
         for &feature in removed {
             let row = &self.feature_emb[feature].0;
             for h in 0..HALFKP_HIDDEN {
@@ -347,11 +422,40 @@ impl HalfKpModel {
         if ctx.ply > 0 {
             ctx.ply -= 1;
         }
+        if let Some(deferred) = ctx.deferred_child.as_mut() {
+            deferred.get_mut().update = None;
+        }
     }
 
     pub fn evaluate_search_context(&self, pos: &Position, ctx: &HalfKpSearchContext) -> f32 {
+        let vectorized = ctx.deferred_child.is_some();
+        let evaluate = |black: &HalfKpAccumulator, white: &HalfKpAccumulator| {
+            #[cfg(target_arch = "x86_64")]
+            if vectorized && self.use_avx2 {
+                let (own, other) = if pos.side_to_move() == Color::Black {
+                    (black, white)
+                } else {
+                    (white, black)
+                };
+                let hidden = unsafe {
+                    super::kernels::clipped_readout_avx2(&own.hidden, &other.hidden, &self.out_w)
+                };
+                return (hidden
+                    + self.out_b
+                    + own.material / 1000.0 * self.out_w[HALFKP_HIDDEN * 2])
+                    * self.target_scale;
+            }
+            let _ = vectorized;
+            self.evaluate_accumulators(pos, black, white)
+        };
+        if let Some(deferred) = &ctx.deferred_child {
+            let mut deferred = deferred.borrow_mut();
+            self.materialize_deferred(&mut deferred, ctx.ply, pos);
+            let frame = &deferred.frames[ctx.ply];
+            return evaluate(&frame.black, &frame.white);
+        }
         let frame = &ctx.frames[ctx.ply];
-        self.evaluate_accumulators(pos, &frame.black, &frame.white)
+        evaluate(&frame.black, &frame.white)
     }
 
     pub fn update_accumulator_from_positions(

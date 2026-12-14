@@ -1,6 +1,8 @@
 #[cfg(feature = "halfkp64")]
 use super::capture_policy::HalfKpCaptureWeights;
-use super::{EvaluationContext, Evaluator, HalfKpModel, SparseModel, TinyNnueModel};
+use super::{
+    EvaluationContext, Evaluator, HalfKpModel, HalfKpSearchContext, SparseModel, TinyNnueModel,
+};
 use anyhow::{anyhow, Result};
 use shogi_core::Move;
 use shogi_lib::Position;
@@ -112,6 +114,13 @@ impl EngineEvaluator {
             _ => None,
         }
     }
+    fn halfkp_context_model(&self, _context: &HalfKpSearchContext) -> Option<&HalfKpModel> {
+        #[cfg(feature = "halfkp64")]
+        if let Self::HalfKpTactical(weights) = self {
+            return Some(weights.context_model(_context));
+        }
+        self.halfkp_model()
+    }
 }
 
 impl Evaluator for EngineEvaluator {
@@ -126,7 +135,7 @@ impl Evaluator for EngineEvaluator {
             Self::TinyNnue(model) => model.predict_from_position(position),
             Self::HalfKp(model) => model.predict_from_position(position),
             #[cfg(feature = "halfkp64")]
-            Self::HalfKpTactical(weights) => weights.model.predict_from_position(position),
+            Self::HalfKpTactical(weights) => weights.evaluate(position),
             Self::HybridNnue(evaluator) => evaluator.evaluate(position),
         }
     }
@@ -145,6 +154,12 @@ impl Evaluator for EngineEvaluator {
     }
 
     fn begin_context(&self, position: &Position) -> Option<EvaluationContext> {
+        #[cfg(feature = "halfkp64")]
+        if let Self::HalfKpTactical(weights) = self {
+            return weights
+                .begin_selected_context(position)
+                .map(EvaluationContext::HalfKp);
+        }
         self.halfkp_model()?
             .begin_search_context(position)
             .map(EvaluationContext::HalfKp)
@@ -152,23 +167,29 @@ impl Evaluator for EngineEvaluator {
 
     fn evaluate_context(&self, position: &Position, context: &EvaluationContext) -> Option<f32> {
         let EvaluationContext::HalfKp(ctx) = context;
-        Some(self.halfkp_model()?.evaluate_search_context(position, ctx))
+        Some(
+            self.halfkp_context_model(ctx)?
+                .evaluate_search_context(position, ctx),
+        )
     }
 
     fn commit_context_move(&self, context: &mut EvaluationContext, position: &Position) {
-        if let (Some(model), EvaluationContext::HalfKp(ctx)) = (self.halfkp_model(), context) {
+        let EvaluationContext::HalfKp(ctx) = context;
+        if let Some(model) = self.halfkp_context_model(ctx) {
             model.commit_search_context_move(ctx, position);
         }
     }
 
     fn prepare_context_move(&self, context: &mut EvaluationContext, position: &Position, mv: Move) {
-        if let (Some(model), EvaluationContext::HalfKp(ctx)) = (self.halfkp_model(), context) {
+        let EvaluationContext::HalfKp(ctx) = context;
+        if let Some(model) = self.halfkp_context_model(ctx) {
             model.prepare_search_context(ctx, position, mv);
         }
     }
 
     fn undo_context_move(&self, context: &mut EvaluationContext) {
-        if let (Some(model), EvaluationContext::HalfKp(ctx)) = (self.halfkp_model(), context) {
+        let EvaluationContext::HalfKp(ctx) = context;
+        if let Some(model) = self.halfkp_context_model(ctx) {
             model.undo_search_context(ctx);
         }
     }

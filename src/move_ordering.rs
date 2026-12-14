@@ -4,6 +4,30 @@ use arrayvec::ArrayVec;
 use shogi_core::{Color, Move, PieceKind, Square};
 use shogi_lib::Position;
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+struct ContinuationKeys {
+    origins: [u16; Square::NUM],
+    targets: [u16; Square::NUM],
+    drops: [[u16; 2]; 7],
+    promotion: u16,
+}
+
+fn fold_continuation_key(key: u64) -> u16 {
+    (key ^ (key >> 40)) as u16
+}
+
+static CONTINUATION_KEYS: LazyLock<ContinuationKeys> = LazyLock::new(|| {
+    let compact = |key: u64| fold_continuation_key(key.rotate_right(11));
+    ContinuationKeys {
+        origins: std::array::from_fn(|square| compact(ZOBRIST_KEYS.board[0][square][0])),
+        targets: std::array::from_fn(|square| compact(ZOBRIST_KEYS.board[1][square][1])),
+        drops: std::array::from_fn(|kind| {
+            std::array::from_fn(|color| compact(ZOBRIST_KEYS.hand[kind][1][color]))
+        }),
+        promotion: compact(ZOBRIST_KEYS.side_to_move),
+    }
+});
 
 fn board_piece_kind_index(kind: PieceKind) -> usize {
     match kind {
@@ -265,6 +289,68 @@ impl MoveOrdering {
                     .get(index)
                     .map_or(0, |&score| i32::from(score))
             })
+    }
+
+    pub(crate) fn node_continuation_key(&self, position: &Position) -> Option<u16> {
+        if self.continuation.is_empty() {
+            return None;
+        }
+        position
+            .last_move()
+            .map(|previous| fold_continuation_key(hash_move(previous).rotate_left(19)))
+    }
+
+    pub(crate) fn score_node_move(
+        &self,
+        mv: Move,
+        position: &Position,
+        previous: Option<u16>,
+    ) -> (i32, i32) {
+        let to = mv.to().array_index();
+        let (piece, shift, exchange, from_hash) = match mv {
+            Move::Normal { from, to, promote } => {
+                let piece = position.piece_at(from).expect("generated move source");
+                let (capture, exchange) = position.piece_at(to).map_or((0, 0), |victim| {
+                    let attacker_value = get_piece_value(piece.piece_kind());
+                    let victim_value = get_piece_value(victim.piece_kind());
+                    (
+                        100 * victim_value - attacker_value,
+                        victim_value - attacker_value,
+                    )
+                });
+                let history = self
+                    .butterfly_history
+                    .get_score(from, to, position.side_to_move());
+                let from_hash = previous.map_or(0, |_| {
+                    CONTINUATION_KEYS.origins[from.array_index()]
+                        ^ if promote {
+                            CONTINUATION_KEYS.promotion
+                        } else {
+                            0
+                        }
+                });
+                (
+                    piece,
+                    capture + history + if promote { 500 } else { 0 },
+                    exchange,
+                    from_hash,
+                )
+            }
+            Move::Drop { piece, .. } => {
+                let from_hash = previous.map_or(0, |_| {
+                    CONTINUATION_KEYS.drops[hand_piece_kind_index(piece.piece_kind())]
+                        [color_to_index(piece.color())]
+                });
+                (piece, 100, 0, from_hash)
+            }
+        };
+        let piece_score = self.piece_to_history.history[board_piece_kind_index(piece.piece_kind())]
+            [to][color_to_index(piece.color())];
+        let continuation = previous.map_or(0, |parent| {
+            let hash = parent ^ from_hash ^ CONTINUATION_KEYS.targets[to];
+            i32::from(self.continuation[usize::from(hash)])
+        });
+        (shift + piece_score + continuation, exchange)
     }
 
     pub(crate) fn update_search_history(&mut self, mv: Move, position: &Position, delta: i32) {

@@ -326,22 +326,8 @@ pub(super) fn extract_halfkp_features_fixed(
     pos: &shogi_lib::Position,
     perspective: Color,
 ) -> Option<HalfKpFixedFeatures> {
-    let mut own_king = None;
+    let own_king = pos.king_position(perspective)?;
     let mut material = 0.0;
-    for &sq in BOARD_SQUARES.iter() {
-        if let Some(piece) = pos.piece_at(sq) {
-            let value = piece_kind_value(piece.piece_kind());
-            material += if piece.color() == perspective {
-                value
-            } else {
-                -value
-            };
-            if piece.piece_kind() == PieceKind::King && piece.color() == perspective {
-                own_king = Some(sq);
-            }
-        }
-    }
-    let own_king = own_king?;
     let oriented_king = if perspective == Color::Black {
         own_king
     } else {
@@ -353,15 +339,20 @@ pub(super) fn extract_halfkp_features_fixed(
 
     let mut features = [0usize; 64];
     let mut len = 0;
-    for &sq in BOARD_SQUARES.iter() {
-        if let Some(piece) = pos.piece_at(sq) {
-            if piece.piece_kind() == PieceKind::King && piece.color() == perspective {
-                continue;
-            }
-            if let Some(state) = halfkp_piece_state(piece, Some(sq), 0, perspective, mirror) {
-                features[len] = king_bucket * HALFKP_PIECE_STATES + state;
-                len += 1;
-            }
+    for sq in pos.occupied_squares() {
+        let piece = pos.piece_at(sq).expect("occupied square has a piece");
+        let value = piece_kind_value(piece.piece_kind());
+        material += if piece.color() == perspective {
+            value
+        } else {
+            -value
+        };
+        if sq == own_king {
+            continue;
+        }
+        if let Some(state) = halfkp_piece_state(piece, Some(sq), 0, perspective, mirror) {
+            features[len] = king_bucket * HALFKP_PIECE_STATES + state;
+            len += 1;
         }
     }
     for color in [Color::Black, Color::White] {

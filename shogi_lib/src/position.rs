@@ -3,6 +3,8 @@ use crate::tables::{ATTACK_TABLE, BETWEEN_TABLE};
 use crate::zobrist::{Key, ZOBRIST_TABLE};
 use shogi_core::{Color, Hand, Move, Piece, PieceKind, Square, ToUsi};
 use std::fmt::{Result as FmtResult, Write};
+use std::ops::Index;
+use std::sync::OnceLock;
 
 /// Represents a state of the game with history. This provides the ability to do and undo moves.
 #[derive(Debug, Clone)]
@@ -36,7 +38,7 @@ impl Position {
             captured: None,
             last_moved_piece: None,
             last_move: None,
-            attack_info: AttackInfo::new(checkers, &inner),
+            attack_info: AttackInfo::new(checkers),
         };
         Self {
             inner,
@@ -82,6 +84,16 @@ impl Position {
     pub fn in_check(&self) -> bool {
         !self.checkers().is_empty()
     }
+    pub fn last_move_answered_check(&self) -> bool {
+        self.last_move().is_some()
+            && self
+                .states
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|state| !state.attack_info.checkers().is_empty())
+    }
+
     pub fn is_check_move(&self, m: Move) -> bool {
         match m {
             Move::Normal { from, to, promote } => {
@@ -108,8 +120,14 @@ impl Position {
         }
     }
     pub fn do_move(&mut self, m: Move) {
-        let c = self.side_to_move();
         let is_check = self.is_check_move(m);
+        self.do_move_with_check(m, is_check);
+    }
+
+    /// Apply a move with the check status computed for this position.
+    pub fn do_move_with_check(&mut self, m: Move, is_check: bool) {
+        debug_assert_eq!(is_check, self.is_check_move(m));
+        let c = self.side_to_move();
         let captured = self.inner.piece_at(m.to());
         let last_moved_piece;
         let mut keys = self.state().keys;
@@ -144,8 +162,7 @@ impl Position {
                 *self.inner.piece_at_mut(to) = Some(target_piece);
                 self.inner.side = c.flip();
                 // Update keys
-                keys.0 ^= ZOBRIST_TABLE.board(from, piece);
-                keys.0 ^= ZOBRIST_TABLE.board(to, target_piece);
+                keys.0 ^= ZOBRIST_TABLE.board(from, piece) ^ ZOBRIST_TABLE.board(to, target_piece);
                 if is_check {
                     AttackInfo::calculate_checkers(&self.inner)
                 } else {
@@ -184,7 +201,7 @@ impl Position {
             captured,
             last_moved_piece,
             last_move: Some(m),
-            attack_info: AttackInfo::new(checkers, &self.inner),
+            attack_info: AttackInfo::new(checkers),
         });
     }
     pub fn undo_move(&mut self, m: Move) {
@@ -237,8 +254,12 @@ impl Position {
     pub(crate) fn occupied_bitboard(&self) -> Bitboard {
         self.inner.occupied_bitboard()
     }
+    pub fn occupied_squares(&self) -> impl Iterator<Item = Square> {
+        self.occupied_bitboard().into_iter()
+    }
+
     #[inline(always)]
-    pub(crate) fn king_position(&self, c: Color) -> Option<Square> {
+    pub fn king_position(&self, c: Color) -> Option<Square> {
         self.inner.king_position(c)
     }
     #[inline(always)]
@@ -255,7 +276,7 @@ impl Position {
     }
     #[inline(always)]
     pub(crate) fn pinned(&self, c: Color) -> Bitboard {
-        self.state().attack_info.pinned(c)
+        self.state().attack_info.pinned(&self.inner, c)
     }
     #[inline(always)]
     fn state(&self) -> &State {
@@ -263,7 +284,12 @@ impl Position {
     }
     #[inline(always)]
     fn checkable(&self, pk: PieceKind, sq: Square) -> bool {
-        self.state().attack_info.checkable(pk, sq)
+        self.check_targets()[pk.array_index()].contains(sq)
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_targets(&self) -> &CheckTargets {
+        self.state().attack_info.check_targets(&self.inner)
     }
 
     /// Make a hypothetical pass for search. This is never a legal game move.
@@ -277,7 +303,7 @@ impl Position {
             captured: None,
             last_moved_piece: None,
             last_move: None,
-            attack_info: AttackInfo::new(AttackInfo::calculate_checkers(&self.inner), &self.inner),
+            attack_info: AttackInfo::new(AttackInfo::calculate_checkers(&self.inner)),
         });
     }
 
@@ -289,6 +315,7 @@ impl Position {
     }
 
     pub fn switch_turn(&mut self) {
+        self.check_targets();
         self.inner.side = self.inner.side.flip();
         let state = self.states.last_mut().expect("empty states");
         state.keys.0 ^= Key::COLOR;
@@ -427,63 +454,87 @@ struct AttackInfo {
     /// 手番側の王に対して王手をかけている相手駒の位置
     checkers: Bitboard,
     /// 各駒種が王手になり得る位置
-    checkables: [Bitboard; PieceKind::NUM],
+    checkables: OnceLock<CheckTargets>,
     /// Color番目の玉を飛び駒から守っている駒（Color問わず）の位置
-    pinned: [Bitboard; Color::NUM],
+    pinned: [OnceLock<Bitboard>; Color::NUM],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CheckTargets([Bitboard; 10]);
+
+impl Index<usize> for CheckTargets {
+    type Output = Bitboard;
+
+    #[inline(always)]
+    fn index(&self, kind: usize) -> &Bitboard {
+        // Promoted pawn, lance, knight and silver have the gold's moves.
+        const SLOTS: [usize; PieceKind::NUM] = [0, 1, 2, 3, 4, 5, 6, 7, 4, 4, 4, 4, 8, 9];
+        &self.0[SLOTS[kind]]
+    }
 }
 
 impl AttackInfo {
-    pub fn new(checkers: Bitboard, pos: &PartialPosition) -> Self {
-        let opp = pos.side.flip();
-        let occ = pos.occupied_bitboard();
-        let mut pinned = [Bitboard::empty(), Bitboard::empty()];
-        for c in Color::all() {
-            if let Some(sq) = pos.king_position(c) {
-                #[rustfmt::skip]
-                let snipers = (
-                      (ATTACK_TABLE.pseudo_attack(PieceKind::Lance, sq, c) & pos.piece_bb[PieceKind::Lance.array_index()])
-                    | (ATTACK_TABLE.pseudo_attack(PieceKind::Bishop, sq, c) & (pos.piece_bb[PieceKind::Bishop.array_index()] | pos.piece_bb[PieceKind::ProBishop.array_index()]))
-                    | (ATTACK_TABLE.pseudo_attack(PieceKind::Rook, sq, c) & (pos.piece_bb[PieceKind::Rook.array_index()] | pos.piece_bb[PieceKind::ProRook.array_index()]))
-                ) & pos.player_bb[c.flip().array_index()];
-                for sniper in snipers {
-                    let blockers = BETWEEN_TABLE[sq.array_index()][sniper.array_index()] & occ;
-                    if blockers.count() == 1 {
-                        pinned[c.array_index()] |= blockers;
-                    }
+    fn new(checkers: Bitboard) -> Self {
+        Self {
+            checkers,
+            checkables: OnceLock::new(),
+            pinned: [const { OnceLock::new() }; Color::NUM],
+        }
+    }
+
+    #[inline]
+    fn check_targets(&self, pos: &PartialPosition) -> &CheckTargets {
+        self.checkables
+            .get_or_init(|| Self::calculate_check_targets(pos))
+    }
+
+    #[inline]
+    fn pinned(&self, pos: &PartialPosition, c: Color) -> Bitboard {
+        *self.pinned[c.array_index()].get_or_init(|| Self::calculate_pinned(pos, c))
+    }
+
+    fn calculate_pinned(pos: &PartialPosition, c: Color) -> Bitboard {
+        let mut pinned = Bitboard::empty();
+        if let Some(sq) = pos.king_position(c) {
+            let occ = pos.occupied_bitboard();
+            #[rustfmt::skip]
+            let snipers = (
+                  (ATTACK_TABLE.pseudo_attack(PieceKind::Lance, sq, c) & pos.piece_bb[PieceKind::Lance.array_index()])
+                | (ATTACK_TABLE.pseudo_attack(PieceKind::Bishop, sq, c) & (pos.piece_bb[PieceKind::Bishop.array_index()] | pos.piece_bb[PieceKind::ProBishop.array_index()]))
+                | (ATTACK_TABLE.pseudo_attack(PieceKind::Rook, sq, c) & (pos.piece_bb[PieceKind::Rook.array_index()] | pos.piece_bb[PieceKind::ProRook.array_index()]))
+            ) & pos.player_bb[c.flip().array_index()];
+            for sniper in snipers {
+                let blockers = BETWEEN_TABLE[sq.array_index()][sniper.array_index()] & occ;
+                if blockers.count() == 1 {
+                    pinned |= blockers;
                 }
             }
         }
+        pinned
+    }
+
+    fn calculate_check_targets(pos: &PartialPosition) -> CheckTargets {
+        let opp = pos.side.flip();
+        let occ = pos.occupied_bitboard();
         if let Some(sq) = pos.king_position(opp) {
             let ka = ATTACK_TABLE.ka.attack(sq, &occ);
             let hi = ATTACK_TABLE.hi.attack(sq, &occ);
             let ki = ATTACK_TABLE.ki.attack(sq, opp);
             let gi = ATTACK_TABLE.gi.attack(sq, opp);
-            Self {
-                checkers,
-                checkables: [
-                    ATTACK_TABLE.fu.attack(sq, opp),
-                    ATTACK_TABLE.ky.attack(sq, opp, &occ),
-                    ATTACK_TABLE.ke.attack(sq, opp),
-                    gi,
-                    ki,
-                    ka,
-                    hi,
-                    Bitboard::empty(),
-                    ki,
-                    ki,
-                    ki,
-                    ki,
-                    ka | ki,
-                    hi | gi,
-                ],
-                pinned,
-            }
+            CheckTargets([
+                ATTACK_TABLE.fu.attack(sq, opp),
+                ATTACK_TABLE.ky.attack(sq, opp, &occ),
+                ATTACK_TABLE.ke.attack(sq, opp),
+                gi,
+                ki,
+                ka,
+                hi,
+                Bitboard::empty(),
+                ka | ki,
+                hi | gi,
+            ])
         } else {
-            Self {
-                checkers,
-                checkables: [Bitboard::empty(); PieceKind::NUM],
-                pinned,
-            }
+            CheckTargets([Bitboard::empty(); 10])
         }
     }
     #[rustfmt::skip]
@@ -508,14 +559,6 @@ impl AttackInfo {
     #[inline(always)]
     pub fn checkers(&self) -> Bitboard {
         self.checkers
-    }
-    #[inline(always)]
-    pub fn pinned(&self, c: Color) -> Bitboard {
-        self.pinned[c.array_index()]
-    }
-    #[inline(always)]
-    pub fn checkable(&self, pk: PieceKind, sq: Square) -> bool {
-        self.checkables[pk.array_index()].contains(sq)
     }
 }
 

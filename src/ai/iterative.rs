@@ -83,7 +83,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
         scored_moves.sort_unstable_by_key(|a| -a.1);
         let mut sorted_moves = scored_moves;
-        let root_hash = PositionHasher::calculate_hash(position);
+        let root_hash = self.cache_position_key(position);
         if let Some(tt_move) = self
             .transposition_table
             .get(root_hash)
@@ -289,8 +289,12 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 let mut best_score = f32::NEG_INFINITY;
                 let mut best_index = 0;
                 let mut best_pv = Vec::new();
+                // Only a complete score within this aspiration window can
+                // replace the previous iteration when the clock runs out.
+                let mut verified = None;
                 for (index, (mv, quiet, work)) in moves.iter_mut().enumerate() {
                     if self.is_time_up() {
+                        self.apply_verified_root_move(&mut best, verified);
                         break 'depths;
                     }
                     let mv = *mv;
@@ -340,10 +344,17 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     self.sennichite_detector.unrecord_last_position();
                     self.undo_move(position, mv);
                     let Some((score, pv)) = result else {
+                        self.apply_verified_root_move(&mut best, verified);
                         break 'depths;
                     };
                     *work = self.nodes_searched - before;
                     let score = -score;
+                    if depth > 1 && score > alpha && score < beta {
+                        let mut line = Vec::with_capacity(pv.len() + 1);
+                        line.push(mv);
+                        line.extend(pv.iter().copied());
+                        verified = Some((mv, score, line));
+                    }
                     if score > best_score {
                         best_index = index;
                         best_score = score;
@@ -402,5 +413,17 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             }
         }
         Some(best)
+    }
+
+    fn apply_verified_root_move(
+        &mut self,
+        best: &mut Move,
+        verified: Option<(Move, f32, Vec<Move>)>,
+    ) {
+        if let Some((mv, score, line)) = verified {
+            *best = mv;
+            self.last_root_score = Some(score);
+            self.last_pv = line;
+        }
     }
 }

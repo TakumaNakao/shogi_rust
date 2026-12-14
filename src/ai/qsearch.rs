@@ -1,5 +1,44 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct CompactQEntry {
+    tag: u64,
+    generation: u32,
+    score: f32,
+}
+
+impl CompactQEntry {
+    fn new(key: u64, generation: u32, score: f32, alpha: f32, beta: f32, ply: u16) -> Self {
+        let bound = if score >= beta {
+            2
+        } else if score <= alpha {
+            3
+        } else {
+            1
+        };
+        Self {
+            tag: (key & !3) | bound,
+            generation,
+            score: score_to_tt(score, ply),
+        }
+    }
+
+    fn probe(self, key: u64, generation: u32, alpha: f32, beta: f32, ply: u16) -> Option<f32> {
+        // In a single-entry set the slot index uniquely determines the two
+        // omitted low bits given the high half of the key.
+        if self.tag & !3 != key & !3 || generation != self.generation {
+            return None;
+        }
+        let score = score_from_tt(self.score, ply);
+        match self.tag & 3 {
+            1 => Some(score),
+            2 if score >= beta => Some(score),
+            3 if score <= alpha => Some(score),
+            _ => None,
+        }
+    }
+}
+
 /// Describes why a training qsearch trace stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsearchLeafKind {
@@ -159,9 +198,8 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
 
     fn skip_quiescence_capture(&self, position: &Position, mv: Move) -> bool {
         if self.selective_search {
-            return position
-                .capture_exchange_value(mv, get_piece_value)
-                .is_some_and(|gain| gain < -100 && !position.is_check_move(mv));
+            return position.capture_exchange_at_least(mv, -100, get_piece_value) == Some(false)
+                && !position.is_check_move(mv);
         }
         let gain = self.see(position, mv);
         if gain >= 0 {
@@ -198,7 +236,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             );
         }
         if self.selective_search {
-            return position.legal_tactical_moves_with_drop_checks(include_checking_drops);
+            return position.legal_tactical_moves_fast(include_checking_drops);
         }
         if !include_checking_drops {
             return Self::filter_quiescence_moves_from_legal(
@@ -213,12 +251,83 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     pub(super) fn quiescence_search_internal(
         &mut self,
         position: &mut Position,
-        mut alpha: f32,
+        alpha: f32,
         beta: f32,
         ply_from_root: u16,
         quiescence_ply: u8,
         precomputed_moves: Option<LegalMoves>,
     ) -> Option<(f32, Vec<Move>)> {
+        self.quiescence_score(
+            position,
+            alpha,
+            beta,
+            ply_from_root,
+            quiescence_ply,
+            precomputed_moves,
+        )
+        .map(|score| (score, Vec::new()))
+    }
+
+    fn quiescence_score(
+        &mut self,
+        position: &mut Position,
+        alpha: f32,
+        beta: f32,
+        ply_from_root: u16,
+        quiescence_ply: u8,
+        precomputed_moves: Option<LegalMoves>,
+    ) -> Option<f32> {
+        if self.compact_q_table.is_empty() || self.null_search || precomputed_moves.is_some() {
+            return self.quiescence_uncached(
+                position,
+                alpha,
+                beta,
+                ply_from_root,
+                quiescence_ply,
+                precomputed_moves,
+            );
+        }
+        // The last square affects the set of allowed recaptures. Match the
+        // quiescence ply and whether the move was a check evasion as well.
+        let last_square = position
+            .last_move()
+            .map_or(0, |mv| u64::from(mv.to().index()));
+        let was_evasion = u64::from(position.last_move_answered_check());
+        let signature = u64::from(quiescence_ply) + 16 * last_square + 2048 * was_evasion;
+        let key = self.cache_position_key(position) ^ signature.wrapping_mul(0x9e3779b97f4a7c15);
+        let slot = (key ^ (key >> 32)) as usize & (self.compact_q_table.len() - 1);
+        let generation = self.search_generation;
+        let cached = self.compact_q_table[slot].probe(key, generation, alpha, beta, ply_from_root);
+        if let Some(score) =
+            cached.filter(|_| !self.sennichite_detector.has_prior_occurrence(position))
+        {
+            if self.is_time_up() {
+                return None;
+            }
+            self.nodes_searched += 1;
+            self.quiescence_nodes_searched += 1;
+            return Some(score);
+        }
+        let score =
+            self.quiescence_uncached(position, alpha, beta, ply_from_root, quiescence_ply, None)?;
+        if !is_history_dependent_score(score)
+            && !self.sennichite_detector.has_prior_occurrence(position)
+        {
+            self.compact_q_table[slot] =
+                CompactQEntry::new(key, generation, score, alpha, beta, ply_from_root);
+        }
+        Some(score)
+    }
+
+    fn quiescence_uncached(
+        &mut self,
+        position: &mut Position,
+        mut alpha: f32,
+        beta: f32,
+        ply_from_root: u16,
+        quiescence_ply: u8,
+        precomputed_moves: Option<LegalMoves>,
+    ) -> Option<f32> {
         assert!(
             alpha < beta,
             "invalid quiescence window: alpha={alpha}, beta={beta}"
@@ -233,9 +342,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         let stand_pat_score = if in_check {
             None
         } else {
-            let score = self.evaluate_position(position);
+            let score = self.raw_search_evaluation(position);
             if score >= beta {
-                return Some((beta, Vec::new()));
+                return Some(beta);
             }
             alpha = alpha.max(score);
             Some(score)
@@ -245,7 +354,14 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let generated = moves.len();
             (moves, generated)
         } else {
-            self.obtain_quiescence_moves(position, precomputed_moves, quiescence_ply)
+            let (mut moves, generated) =
+                self.obtain_quiescence_moves(position, precomputed_moves, quiescence_ply);
+            if self.selective_search && quiescence_ply >= 3 {
+                if let Some(last) = position.last_move() {
+                    moves.retain(|mv| mv.to() == last.to() || position.is_check_move(*mv));
+                }
+            }
+            (moves, generated)
         };
 
         self.quiescence_moves_generated += generated_moves as u64;
@@ -253,28 +369,53 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         if moves.is_empty() {
             if in_check {
                 self.quiescence_terminal_mates += 1;
-                return Some((mate_loss_score(ply_from_root), Vec::new()));
+                return Some(mate_loss_score(ply_from_root));
             }
-            return Some((
-                stand_pat_score.expect("non-check position has stand-pat"),
-                Vec::new(),
-            ));
+            return stand_pat_score;
         }
         self.quiescence_moves_considered += moves.len() as u64;
 
         let mut best_score = stand_pat_score.unwrap_or(-f32::INFINITY);
-        let mut scored_moves: Vec<(Move, i32)> = moves
-            .iter()
-            .map(|&mv| {
+        let score_moves = || {
+            moves.iter().map(|&mv| {
                 (
                     mv,
                     self.move_ordering.score_move_without_counter(&mv, position),
                 )
             })
-            .collect();
+        };
+        let mut local = ArrayVec::<(Move, i32), 32>::new();
+        let mut heap;
+        let scored_moves: &mut [(Move, i32)] = if moves.len() <= local.capacity() {
+            local.extend(score_moves());
+            &mut local
+        } else {
+            heap = score_moves().collect::<Vec<_>>();
+            &mut heap
+        };
         scored_moves.sort_unstable_by_key(|a| -a.1);
 
-        for (mv, _) in scored_moves {
+        for &(mv, _) in scored_moves.iter() {
+            if self.selective_search && quiescence_ply >= 1 && alpha.abs() < SELECTIVE_SCORE_LIMIT {
+                if let (Some(static_score), Some(victim)) =
+                    (stand_pat_score, position.piece_at(mv.to()))
+                {
+                    let kind = victim.piece_kind();
+                    let material =
+                        get_piece_value(kind) + get_piece_value(kind.unpromote().unwrap_or(kind));
+                    let promotion = if matches!(mv, Move::Normal { promote: true, .. }) {
+                        380
+                    } else {
+                        0
+                    };
+                    if static_score + (material + promotion + 245) as f32 <= alpha
+                        && !position.is_check_move(mv)
+                    {
+                        self.quiescence_see_skips += 1;
+                        continue;
+                    }
+                }
+            }
             if !in_check && self.skip_quiescence_capture(position, mv) {
                 self.quiescence_see_skips += 1;
                 continue;
@@ -286,15 +427,15 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             self.sennichite_detector
                 .record_position_after_move(position, moved_by);
             let score_result = if let Some(score) = self.sennichite_score(position) {
-                Some((score, Vec::new()))
+                Some(score)
             } else if quiescence_ply >= MAX_QUIESCENCE_PLY {
                 if position.in_check() && !position.has_legal_evasion() {
-                    Some((mate_loss_score(ply_from_root.saturating_add(1)), Vec::new()))
+                    Some(mate_loss_score(ply_from_root.saturating_add(1)))
                 } else {
-                    Some((self.evaluate_position(position), Vec::new()))
+                    Some(self.raw_search_evaluation(position))
                 }
             } else {
-                self.quiescence_search_internal(
+                self.quiescence_score(
                     position,
                     -beta,
                     -alpha,
@@ -306,20 +447,16 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             self.sennichite_detector.unrecord_last_position();
             self.undo_move(position, mv);
 
-            if let Some((current_score, _)) = score_result {
-                let negated_score = -current_score;
-                if negated_score > best_score {
-                    best_score = negated_score;
-                }
-                alpha = alpha.max(negated_score);
-                if alpha >= beta {
-                    break;
-                }
-            } else {
-                return None;
+            let negated_score = -score_result?;
+            if negated_score > best_score {
+                best_score = negated_score;
+            }
+            alpha = alpha.max(negated_score);
+            if alpha >= beta {
+                break;
             }
         }
-        Some((best_score, Vec::new()))
+        Some(best_score)
     }
 
     fn quiescence_search_trace_internal(

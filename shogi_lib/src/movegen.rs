@@ -26,6 +26,64 @@ impl Position {
         av
     }
 
+    /// Validate an individual candidate without generating the other moves.
+    pub fn is_legal_out_of_check_move(&self, mv: Move) -> bool {
+        if self.in_check() {
+            return false;
+        }
+        let side = self.side_to_move();
+        let target = mv.to();
+        if self.player_bitboard(side).contains(target) {
+            return false;
+        }
+        let rank = RELATIVE_RANKS[target.array_index()][side.array_index()];
+        let allows_unpromoted = |kind| match kind {
+            PieceKind::Pawn | PieceKind::Lance => rank > 1,
+            PieceKind::Knight => rank > 2,
+            _ => true,
+        };
+
+        match mv {
+            Move::Normal { from, promote, .. } => {
+                let Some(piece) = self.piece_at(from).filter(|piece| piece.color() == side) else {
+                    return false;
+                };
+                let kind = piece.piece_kind();
+                if promote {
+                    if kind.promote().is_none()
+                        || !(PROMOTABLE[target.array_index()][side.array_index()]
+                            || PROMOTABLE[from.array_index()][side.array_index()])
+                    {
+                        return false;
+                    }
+                } else if !allows_unpromoted(kind) {
+                    return false;
+                }
+                ATTACK_TABLE
+                    .attack(kind, from, side, &self.occupied_bitboard())
+                    .contains(target)
+                    && self.is_legal(mv)
+            }
+            Move::Drop { piece, .. } => {
+                let kind = piece.piece_kind();
+                if piece.color() != side
+                    || self.piece_at(target).is_some()
+                    || self.hand(side).count(kind).unwrap_or(0) == 0
+                    || !allows_unpromoted(kind)
+                {
+                    return false;
+                }
+                if kind != PieceKind::Pawn {
+                    return true;
+                }
+                let file = FILES[usize::from(target.file())];
+                let own_pawns = self.player_bitboard(side) & self.piece_kind_bitboard(kind);
+                (own_pawns & file).is_empty()
+                    && !(self.is_check_move(mv) && self.is_pawn_drop_mate(target))
+            }
+        }
+    }
+
     pub fn legal_quiescence_moves(&self) -> ArrayVec<Move, MAX_LEGAL_MOVES> {
         self.legal_quiescence_moves_with_generated_count().0
     }
@@ -51,6 +109,22 @@ impl Position {
         &self,
         include_checking_drops: bool,
     ) -> (ArrayVec<Move, MAX_LEGAL_MOVES>, usize) {
+        self.legal_tactical_moves(include_checking_drops, false)
+    }
+
+    /// Generate tactical moves using piece-specific destination masks.
+    pub fn legal_tactical_moves_fast(
+        &self,
+        include_checking_drops: bool,
+    ) -> (ArrayVec<Move, MAX_LEGAL_MOVES>, usize) {
+        self.legal_tactical_moves(include_checking_drops, true)
+    }
+
+    fn legal_tactical_moves(
+        &self,
+        include_checking_drops: bool,
+        prefilter: bool,
+    ) -> (ArrayVec<Move, MAX_LEGAL_MOVES>, usize) {
         let side = self.side_to_move();
         let occupied = self.occupied_bitboard();
         let Some(king) = self.king_position(side.flip()).filter(|&king| {
@@ -63,7 +137,29 @@ impl Position {
             return (moves, count);
         };
         let mut moves = ArrayVec::new();
-        self.generate_board_moves(&mut moves, &!self.player_bitboard(side));
+        let own = self.player_bitboard(side);
+        if prefilter && (self.pinned(side.flip()) & own).is_empty() {
+            let capture = self.player_bitboard(side.flip());
+            let checks = self.check_targets();
+            let for_kind = |kind: PieceKind| {
+                let promoted = kind
+                    .promote()
+                    .map_or(Bitboard::empty(), |piece| checks[piece.array_index()]);
+                (capture | checks[kind.array_index()] | promoted) & !own
+            };
+            self.generate_for_fu(&mut moves, &for_kind(PieceKind::Pawn));
+            self.generate_for_ky(&mut moves, &for_kind(PieceKind::Lance));
+            self.generate_for_ke(&mut moves, &for_kind(PieceKind::Knight));
+            self.generate_for_gi(&mut moves, &for_kind(PieceKind::Silver));
+            self.generate_for_ka(&mut moves, &for_kind(PieceKind::Bishop));
+            self.generate_for_hi(&mut moves, &for_kind(PieceKind::Rook));
+            self.generate_for_ki(&mut moves, &for_kind(PieceKind::Gold));
+            self.generate_for_ou(&mut moves, &for_kind(PieceKind::King));
+            self.generate_for_um(&mut moves, &for_kind(PieceKind::ProBishop));
+            self.generate_for_ry(&mut moves, &for_kind(PieceKind::ProRook));
+        } else {
+            self.generate_board_moves(&mut moves, &!own);
+        }
         let generated_board_moves = moves.len();
         moves.retain(|m| {
             (self.piece_at(m.to()).is_some() || self.is_check_move(*m)) && self.is_legal(*m)
@@ -119,66 +215,86 @@ impl Position {
             .is_empty()
     }
 
-    /// Material gained in a sequence of captures on one square, assuming
-    /// each side can decline a recapture. Attackers are chosen by their
-    /// material cost. The board is unchanged.
-    pub fn capture_exchange_value(
+    fn exchange_start(
         &self,
         mv: Move,
-        value: impl Fn(PieceKind) -> i32,
-    ) -> Option<i32> {
+        value: &impl Fn(PieceKind) -> i32,
+    ) -> Option<(Square, Square, PieceKind, i32)> {
         let Move::Normal { from, to, promote } = mv else {
             return None;
         };
         let captured = self.piece_at(to)?.piece_kind();
         let mover = self.piece_at(from)?.piece_kind();
-        let mut occupant = if promote { mover.promote()? } else { mover };
-        let take_value = |kind: PieceKind| value(kind) + value(kind.unpromote().unwrap_or(kind));
-        let mut gains = [0; 40];
-        gains[0] = take_value(captured) + value(occupant) - value(mover);
-        let mut count = 0;
-        let target = Bitboard::single(to);
-        let mut occupied = self.occupied_bitboard() & !Bitboard::single(from);
-        let mut side = self.side_to_move().flip();
+        let arrival = if promote { mover.promote()? } else { mover };
+        let gain =
+            value(captured) + value(captured.unpromote().unwrap_or(captured)) + value(arrival)
+                - value(mover);
+        Some((from, to, arrival, gain))
+    }
 
-        // The source squares are removed from occupancy as the exchange
-        // proceeds. The moving piece on the target never attacks itself.
-        while occupant != PieceKind::King && count + 1 < gains.len() {
-            let mut next = None;
-            let mut cheapest = i32::MAX;
-            for source in self.attackers_to(side, to, &occupied) & occupied & !target {
-                let kind = self.piece_at(source).unwrap().piece_kind();
-                let best_kind = if PROMOTABLE[source.array_index()][side.array_index()]
-                    || PROMOTABLE[to.array_index()][side.array_index()]
-                {
-                    kind.promote().unwrap_or(kind)
-                } else {
-                    kind
-                };
-                let cost = take_value(kind);
-                if cost >= cheapest {
+    fn exchange_reply(
+        &self,
+        side: Color,
+        to: Square,
+        occupied: Bitboard,
+        value: &impl Fn(PieceKind) -> i32,
+    ) -> Option<(PieceKind, i32, Bitboard)> {
+        let target = Bitboard::single(to);
+        let mut next = None;
+        let mut cheapest = i32::MAX;
+        for source in self.attackers_to(side, to, &occupied) & occupied & !target {
+            let kind = self.piece_at(source).unwrap().piece_kind();
+            let arrival = if PROMOTABLE[source.array_index()][side.array_index()]
+                || PROMOTABLE[to.array_index()][side.array_index()]
+            {
+                kind.promote().unwrap_or(kind)
+            } else {
+                kind
+            };
+            let cost = value(kind) + value(kind.unpromote().unwrap_or(kind));
+            if cost >= cheapest {
+                continue;
+            }
+            let next_occupied = occupied & !Bitboard::single(source);
+            let king = if kind == PieceKind::King {
+                Some(to)
+            } else {
+                self.king_position(side)
+            };
+            if let Some(king) = king {
+                let attacks = self.attackers_to(side.flip(), king, &next_occupied);
+                if !(attacks & next_occupied & !target).is_empty() {
                     continue;
                 }
-                let next_occupied = occupied & !Bitboard::single(source);
-                let king = if kind == PieceKind::King {
-                    Some(to)
-                } else {
-                    self.king_position(side)
-                };
-                if let Some(king) = king {
-                    let attacks = self.attackers_to(side.flip(), king, &next_occupied);
-                    if !(attacks & next_occupied & !target).is_empty() {
-                        continue;
-                    }
-                }
-                cheapest = cost;
-                next = Some((best_kind, value(best_kind) - value(kind), next_occupied));
             }
-            let Some((arriving, promotion_gain, next_occupied)) = next else {
+            cheapest = cost;
+            next = Some((arrival, value(arrival) - value(kind), next_occupied));
+        }
+        next
+    }
+
+    /// Material gained in a one-square capture sequence. Each side may decline
+    /// the recapture, with the least valuable available attacker used.
+    pub fn capture_exchange_value(
+        &self,
+        mv: Move,
+        value: impl Fn(PieceKind) -> i32,
+    ) -> Option<i32> {
+        let (from, to, mut occupant, initial_gain) = self.exchange_start(mv, &value)?;
+        let mut gains = [0; 40];
+        gains[0] = initial_gain;
+        let mut count = 0;
+        let mut occupied = self.occupied_bitboard() & !Bitboard::single(from);
+        let mut side = self.side_to_move().flip();
+        while occupant != PieceKind::King && count + 1 < gains.len() {
+            let Some((arriving, promotion_gain, next_occupied)) =
+                self.exchange_reply(side, to, occupied, &value)
+            else {
                 break;
             };
             count += 1;
-            gains[count] = take_value(occupant) + promotion_gain - gains[count - 1];
+            let stake = value(occupant) + value(occupant.unpromote().unwrap_or(occupant));
+            gains[count] = stake + promotion_gain - gains[count - 1];
             occupied = next_occupied;
             occupant = arriving;
             side = side.flip();
@@ -188,6 +304,97 @@ impl Position {
             count -= 1;
         }
         Some(gains[0])
+    }
+
+    /// Estimate net material after a legal move, allowing either side to stop
+    /// trading on the target. This is only a move-ordering heuristic.
+    pub fn move_exchange_loses(
+        &self,
+        mv: Move,
+        threshold: i32,
+        value: impl Fn(PieceKind) -> i32,
+    ) -> bool {
+        let to = mv.to();
+        let mut occupied = self.occupied_bitboard() | Bitboard::single(to);
+        let (mut occupant, initial_gain) = match mv {
+            Move::Normal { from, promote, .. } => {
+                occupied &= !Bitboard::single(from);
+                let mover = self.piece_at(from).unwrap().piece_kind();
+                let arriving = if promote {
+                    mover.promote().unwrap()
+                } else {
+                    mover
+                };
+                let captured = self.piece_at(to).map_or(0, |piece| {
+                    let k = piece.piece_kind();
+                    value(k) + value(k.unpromote().unwrap_or(k))
+                });
+                (arriving, captured + value(arriving) - value(mover))
+            }
+            Move::Drop { piece, .. } => (piece.piece_kind(), 0),
+        };
+        let mut balance = initial_gain;
+        let own = self.side_to_move();
+        let mut side = own.flip();
+        for _ in 0..39 {
+            if (side == own) == (balance >= threshold) || occupant == PieceKind::King {
+                break;
+            }
+            let Some((arriving, promotion_gain, next_occupied)) =
+                self.exchange_reply(side, to, occupied, &value)
+            else {
+                break;
+            };
+            let stake = value(occupant) + value(occupant.unpromote().unwrap_or(occupant));
+            let change = stake + promotion_gain;
+            balance += if side == own { change } else { -change };
+            occupied = next_occupied;
+            occupant = arriving;
+            side = side.flip();
+        }
+        balance < threshold
+    }
+
+    /// Test the same exchange against a threshold, stopping as soon as either
+    /// player can guarantee the threshold comparison by declining a capture.
+    pub fn capture_exchange_at_least(
+        &self,
+        mv: Move,
+        threshold: i32,
+        value: impl Fn(PieceKind) -> i32,
+    ) -> Option<bool> {
+        let (from, to, mut occupant, mut balance) = self.exchange_start(mv, &value)?;
+        let initial_side = self.side_to_move();
+        let mut side = initial_side.flip();
+        let mut occupied = self.occupied_bitboard() & !Bitboard::single(from);
+        for _ in 0..39 {
+            let original_to_move = side == initial_side;
+            if original_to_move && balance >= threshold {
+                return Some(true);
+            }
+            if !original_to_move && balance < threshold {
+                return Some(false);
+            }
+            if occupant == PieceKind::King {
+                break;
+            }
+            let Some((arriving, promotion_gain, next_occupied)) =
+                self.exchange_reply(side, to, occupied, &value)
+            else {
+                break;
+            };
+            let stake = value(occupant) + value(occupant.unpromote().unwrap_or(occupant));
+            let change = stake + promotion_gain;
+            if original_to_move {
+                balance += change;
+            } else {
+                balance -= change;
+            }
+            occupied = next_occupied;
+            occupant = arriving;
+            side = side.flip();
+        }
+        Some(balance >= threshold)
     }
 
     pub fn has_legal_evasion(&self) -> bool {
@@ -797,6 +1004,26 @@ mod tests {
                         i + 1
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_tactical_generation_preserves_order() {
+        for (index, sfen) in include_str!("../../converted_records2016_10818.sfen")
+            .lines()
+            .enumerate()
+        {
+            let position = Position::new(
+                PartialPosition::from_usi(&format!("sfen {sfen}")).expect("valid sfen"),
+            );
+            for checks in [false, true] {
+                let expected = position.legal_tactical_moves_with_drop_checks(checks).0;
+                let actual = position.legal_tactical_moves_fast(checks).0;
+                assert_eq!(
+                    actual, expected,
+                    "record position {index}, checking drops {checks}"
+                );
             }
         }
     }

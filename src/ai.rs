@@ -10,6 +10,7 @@ use self::score::*;
 use self::transposition::*;
 use crate::evaluation::{EvaluationContext, Evaluator};
 use crate::move_ordering::MoveOrdering;
+#[cfg(test)]
 use crate::position_hash::PositionHasher;
 use crate::sennichite::{GameHistory, SennichiteStatus};
 use crate::utils::get_piece_value;
@@ -68,8 +69,11 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
     search_generation: u32,
     stop_signal: Option<Arc<AtomicBool>>,
     eval_context: Option<EvaluationContext>,
+    evaluation_salt: u64,
     null_search: bool,
     selective_search: bool,
+    static_cache: Box<[Option<(u64, f32)>]>,
+    compact_q_table: Box<[qsearch::CompactQEntry]>,
     last_completed_depth: u8,
     last_root_score: Option<f32>,
     last_pv: Vec<Move>,
@@ -117,8 +121,19 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             search_generation,
             stop_signal: None,
             eval_context: None,
+            evaluation_salt: 0,
             null_search: false,
             selective_search,
+            static_cache: if selective_search {
+                vec![None; 1 << 17].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
+            compact_q_table: if selective_search {
+                vec![qsearch::CompactQEntry::default(); 1 << 16].into_boxed_slice()
+            } else {
+                Box::new([])
+            },
             last_completed_depth: 0,
             last_root_score: None,
             last_pv: Vec::new(),
@@ -128,6 +143,19 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
 
     fn begin_eval_context(&mut self, position: &Position) {
         self.eval_context = self.evaluator.begin_context(position);
+        self.evaluation_salt = self.eval_context.as_ref().map_or(0, |context| {
+            let EvaluationContext::HalfKp(context) = context;
+            const MIDGAME_EVALUATION_SALT: u64 = 0x350C_8F5D_7149_79A3;
+            if context.uses_midgame_model {
+                MIDGAME_EVALUATION_SALT
+            } else {
+                0
+            }
+        });
+    }
+
+    fn cache_position_key(&self, position: &Position) -> u64 {
+        position.key() ^ self.evaluation_salt
     }
 
     fn evaluate_position(&self, position: &Position) -> f32 {
@@ -137,11 +165,32 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             .unwrap_or_else(|| self.evaluator.evaluate(position))
     }
 
+    fn raw_search_evaluation(&mut self, position: &Position) -> f32 {
+        if self.static_cache.is_empty() {
+            return self.evaluate_position(position);
+        }
+        let key = self.cache_position_key(position);
+        let index = (key ^ (key >> 41)) as usize & (self.static_cache.len() - 1);
+        if let Some((cached_key, score)) = self.static_cache[index] {
+            if cached_key == key {
+                return score;
+            }
+        }
+        let score = self.evaluate_position(position);
+        self.static_cache[index] = Some((key, score));
+        score
+    }
+
     fn make_move(&mut self, position: &mut Position, mv: Move) {
+        let gives_check = position.is_check_move(mv);
+        self.make_move_with_check(position, mv, gives_check);
+    }
+
+    fn make_move_with_check(&mut self, position: &mut Position, mv: Move, gives_check: bool) {
         if let Some(ctx) = self.eval_context.as_mut() {
             self.evaluator.prepare_context_move(ctx, position, mv);
         }
-        position.do_move(mv);
+        position.do_move_with_check(mv, gives_check);
         if let Some(ctx) = self.eval_context.as_mut() {
             self.evaluator.commit_context_move(ctx, position);
         }
@@ -159,6 +208,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         self.sennichite_detector.clear();
         self.transposition_table.clear();
         self.clear_killer_moves();
+        self.compact_q_table.fill(qsearch::CompactQEntry::default());
         self.eval_context = None;
         self.last_root_score = None;
         self.last_pv.clear();
@@ -308,6 +358,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
 
     pub fn recover_from_search_failure(&mut self, position: &Position) {
         self.null_search = false;
+        self.compact_q_table.fill(qsearch::CompactQEntry::default());
         self.move_ordering.clear();
         self.sennichite_detector.clear();
         self.transposition_table.clear();
@@ -396,17 +447,27 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         mv: Move,
         gives_check: bool,
     ) -> i32 {
-        let mut score = if self.selective_search {
+        let score = if self.selective_search {
             self.move_ordering.score_with_continuation(&mv, position)
         } else {
             self.move_ordering.score_move(&mv, position)
         };
+        self.finish_ordering_score(mv, gives_check, score, self.see(position, mv))
+    }
+
+    fn finish_ordering_score(
+        &self,
+        mv: Move,
+        gives_check: bool,
+        mut score: i32,
+        exchange: i32,
+    ) -> i32 {
         if let Move::Normal { promote, .. } = mv {
             if promote {
                 score += 4000;
             }
         }
-        score += self.see(position, mv) * SEE_ORDERING_SCALE;
+        score += exchange * SEE_ORDERING_SCALE;
         if gives_check {
             score += CHECK_MOVE_BONUS;
         }

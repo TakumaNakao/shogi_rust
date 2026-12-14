@@ -280,6 +280,41 @@ mod tests {
         assert_eq!(score, accumulated_score);
     }
 
+    #[cfg(feature = "halfkp64")]
+    #[test]
+    fn tactical_midgame_model_is_selected_once_at_the_search_root() {
+        // The two networks return distinct constants, independent of the moves played.
+        let mut bytes = vec![0u8; 24];
+        bytes[..8].copy_from_slice(b"HKPTAC01");
+        bytes[8..10].copy_from_slice(&16u16.to_le_bytes());
+        bytes[17..19].copy_from_slice(&[76, 120]);
+        let header = HalfKpHeader::current(1.0).unwrap().encode().unwrap();
+        for bias in [10.0f32, 20.0] {
+            let end = bytes.len() + HalfKpFlatModel::encoded_len().unwrap();
+            bytes.extend_from_slice(&header);
+            bytes.resize(end - 4, 0);
+            bytes.extend_from_slice(&bias.to_le_bytes());
+        }
+        let path = write_test_bytes("midgame", &bytes);
+        let engine = EngineEvaluator::new(&path, 0.0).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        for (ply, side, root, next) in [(75, "b", 10.0, 20.0), (120, "w", 20.0, 10.0)] {
+            let sfen = format!("4k4/9/9/9/9/9/9/9/4K4 {side} - {ply}");
+            let (mut pos, _) = crate::utils::position_and_history_from_sfen_or_usi(&sfen).unwrap();
+            let mut context = engine.begin_context(&pos).unwrap();
+            assert_eq!(engine.evaluate(&pos), root);
+            let mv = pos.legal_moves()[0];
+            engine.prepare_context_move(&mut context, &pos, mv);
+            pos.do_move(mv);
+            engine.commit_context_move(&mut context, &pos);
+            assert_eq!(engine.evaluate_context(&pos, &context), Some(root));
+            assert_eq!(engine.evaluate(&pos), next);
+            let fresh = engine.begin_context(&pos).unwrap();
+            assert_eq!(engine.evaluate_context(&pos, &fresh), Some(next));
+        }
+    }
+
     #[test]
     fn halfkp_accumulator_feature_delta_matches_refresh() {
         let position = shogi_lib::Position::default();
@@ -298,6 +333,7 @@ mod tests {
             out_w: [0.1; HALFKP_HIDDEN * 2 + 1],
             out_b: 0.0,
             use_avx2: false,
+            row_major_avx2: false,
         };
         for perspective in [Color::Black, Color::White] {
             let mut delta = model
@@ -327,6 +363,7 @@ mod tests {
             out_w: std::array::from_fn(|i| i as f32 * 0.01),
             out_b: 0.0,
             use_avx2: false,
+            row_major_avx2: false,
         };
         let mut ctx = model.begin_search_context(&position).unwrap();
         model.prepare_search_context(&mut ctx, &position, mv);
@@ -373,6 +410,7 @@ mod tests {
             out_w: std::array::from_fn(|i| i as f32 * 0.01),
             out_b: -0.25,
             use_avx2: false,
+            row_major_avx2: false,
         };
         let mut avx2 = portable.clone();
         avx2.use_avx2 = true;
