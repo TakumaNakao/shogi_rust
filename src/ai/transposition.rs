@@ -82,11 +82,13 @@ type TranspositionCluster = [Option<(u64, TranspositionEntry)>; 2];
 
 pub(super) struct ClusteredTranspositionTable {
     clusters: Box<[TranspositionCluster]>,
+    occupied: usize,
 }
 
 impl ClusteredTranspositionTable {
     pub(super) fn new() -> Self {
         Self {
+            occupied: 0,
             clusters: vec![[None; 2]; 1 << 18].into_boxed_slice(),
         }
     }
@@ -127,11 +129,13 @@ impl ClusteredTranspositionTable {
             .unwrap_or(i32::MIN)
         };
         let victim = usize::from(by_priority(&cluster[1]) < by_priority(&cluster[0]));
+        self.occupied += usize::from(cluster[victim].is_none());
         cluster[victim] = Some((hash, entry));
     }
 
     fn clear(&mut self) {
         self.clusters.fill([None; 2]);
+        self.occupied = 0;
     }
 }
 
@@ -176,10 +180,66 @@ impl TranspositionTable {
         }
     }
 
+    /// Occupied TT slots in per mille. Read shards only when reporting,
+    /// never while holding another shard lock or from the insertion path.
+    pub(super) fn hashfull(&self) -> u16 {
+        let (used, capacity) = match self {
+            Self::Local(table) => (table.len(), TRANSPOSITION_TABLE_MAX_ENTRIES),
+            Self::Clustered(table) => (table.occupied, table.clusters.len() * 2),
+            Self::Shared(table) => {
+                let count = table
+                    .shards
+                    .iter()
+                    .map(|shard| shard.read().unwrap_or_else(|e| e.into_inner()).len())
+                    .sum::<usize>();
+                (count, table.shards.len() * SHARED_TT_ENTRIES_PER_SHARD)
+            }
+        };
+        (used.min(capacity) * 1000 / capacity) as u16
+    }
+
     pub(super) fn local_len(&self) -> Option<usize> {
         match self {
             Self::Local(table) => Some(table.len()),
             Self::Clustered(_) | Self::Shared(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occupancy_is_per_mille_without_double_counting_replacements() {
+        let entry = TranspositionEntry {
+            generation: 1,
+            score: 1.0,
+            depth: 1,
+            node_type: NodeType::Exact,
+            best_move: None,
+        };
+        let mut table = TranspositionTable::Clustered(ClusteredTranspositionTable {
+            clusters: vec![[None; 2]; 2].into_boxed_slice(),
+            occupied: 0,
+        });
+        for (key, used) in [(0, 250), (0, 250), (2, 500), (4, 500), (1, 750), (3, 1000)] {
+            table.insert(key, entry);
+            assert_eq!(table.hashfull(), used);
+        }
+        table.clear();
+        assert_eq!(table.hashfull(), 0);
+        for mut table in [
+            TranspositionTable::local(false),
+            TranspositionTable::Shared(Arc::new(SharedTranspositionTable::new())),
+        ] {
+            for key in 0..1500 {
+                table.insert(key, entry);
+                table.insert(key, entry);
+            }
+            assert_eq!(table.hashfull(), 1);
+            table.clear();
+            assert_eq!(table.hashfull(), 0);
         }
     }
 }

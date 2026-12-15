@@ -1,3 +1,4 @@
+use crate::entering_king::{Declaration, EnteringKingRule};
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use rand::prelude::*;
@@ -47,6 +48,9 @@ struct Args {
     depth: u8,
     #[arg(long, default_value_t = 100)]
     time_limit_ms: u64,
+    /// Match rule for both players and the referee.
+    #[arg(long, default_value = "NoEnteringKing")]
+    entering_king_rule: EnteringKingRule,
     #[arg(long, default_value_t = 200)]
     max_plies: usize,
     #[arg(long, default_value_t = false)]
@@ -69,6 +73,10 @@ enum GameResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GameEndReason {
     Resign,
+    DeclarationWin,
+    DeclarationDraw,
+    InvalidDeclaration,
+    TryWin,
     IllegalMove,
     RepetitionDraw,
     PerpetualCheckLoss,
@@ -98,6 +106,7 @@ impl EngineProcess {
         depth: u8,
         time_limit_ms: u64,
         threads: usize,
+        rule: EnteringKingRule,
     ) -> Result<Self> {
         let mut child = Command::new(engine_path)
             .stdin(Stdio::piped())
@@ -119,6 +128,12 @@ impl EngineProcess {
 
         engine.send("usi")?;
         engine.read_until("usiok")?;
+        if rule != EnteringKingRule::Disabled {
+            engine.send(&format!(
+                "setoption name EnteringKingRule value {}",
+                rule.option()
+            ))?;
+        }
         engine.send(&format!(
             "setoption name EvalFile value {}",
             weights_path.display()
@@ -309,6 +324,7 @@ fn play_game(
     start_sfen: &str,
     new_is_black: bool,
     max_plies: usize,
+    rule: EnteringKingRule,
 ) -> Result<PlayedGame> {
     let mut position = position_from_sfen_or_usi(start_sfen)
         .ok_or_else(|| anyhow!("invalid start sfen: {}", start_sfen))?;
@@ -330,34 +346,57 @@ fn play_game(
         };
 
         let bestmove = engine.bestmove(start_sfen, &moves)?;
+        let winner = |new_won| {
+            if new_won {
+                GameResult::NewWin
+            } else {
+                GameResult::BaselineWin
+            }
+        };
+        if bestmove == "win" {
+            let (result, reason) = match rule.declaration(&position) {
+                Declaration::Win => (winner(new_to_move), GameEndReason::DeclarationWin),
+                Declaration::Draw => (GameResult::Draw, GameEndReason::DeclarationDraw),
+                Declaration::Invalid => (winner(!new_to_move), GameEndReason::InvalidDeclaration),
+            };
+            return Ok(PlayedGame {
+                result,
+                reason,
+                moves,
+            });
+        }
         let Some(mv) = parse_engine_move(&position, &bestmove) else {
             return Ok(PlayedGame {
-                result: if new_to_move {
-                    GameResult::BaselineWin
+                result: winner(!new_to_move),
+                reason: if bestmove == "resign" {
+                    GameEndReason::Resign
                 } else {
-                    GameResult::NewWin
+                    GameEndReason::IllegalMove
                 },
-                reason: GameEndReason::Resign,
                 moves,
             });
         };
 
         if !position.legal_moves().contains(&mv) {
             return Ok(PlayedGame {
-                result: if new_to_move {
-                    GameResult::BaselineWin
-                } else {
-                    GameResult::NewWin
-                },
+                result: winner(!new_to_move),
                 reason: GameEndReason::IllegalMove,
                 moves,
             });
         }
 
+        let try_win = rule.try_move(&position) == Some(mv);
         let moved_by = position.side_to_move();
         position.do_move(mv);
         moves.push(bestmove);
         detector.record_position_after_move(&position, moved_by);
+        if try_win {
+            return Ok(PlayedGame {
+                result: winner(new_to_move),
+                reason: GameEndReason::TryWin,
+                moves,
+            });
+        }
 
         match detector.check_sennichite(&position) {
             SennichiteStatus::Draw => {
@@ -527,6 +566,7 @@ pub fn run() -> Result<()> {
             args.depth,
             args.time_limit_ms,
             args.new_threads,
+            args.entering_king_rule,
         )?;
         let mut baseline_engine = EngineProcess::start(
             &args.baseline_engine,
@@ -536,6 +576,7 @@ pub fn run() -> Result<()> {
             args.depth,
             args.time_limit_ms,
             args.baseline_threads,
+            args.entering_king_rule,
         )?;
         let result = play_game(
             &mut new_engine,
@@ -544,6 +585,7 @@ pub fn run() -> Result<()> {
             &start_sfen,
             new_is_black,
             args.max_plies,
+            args.entering_king_rule,
         )?;
         if let Some(record_dir) = &args.record_dir {
             write_game_record(record_dir, game_index, new_is_black, &start_sfen, &result)?;

@@ -53,6 +53,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
         self.clear_killer_moves();
         self.start_time = Some(Instant::now());
+        self.next_progress = Duration::from_secs(1);
         self.time_limit = time_limit_ms.map(Duration::from_millis);
         self.node_limit = node_limit;
         self.next_time_check_nodes = 0;
@@ -233,19 +234,10 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                         .update_history(&best_move, position, depth as i32 * 20);
                 }
 
-                let elapsed_time = self.start_time.unwrap().elapsed().as_millis();
                 self.last_root_score = Some(best_eval_for_depth);
                 self.last_pv = best_pv_for_depth;
 
-                if let Some(observer) = self.observer.clone() {
-                    observer.on_info(&SearchInfo {
-                        depth,
-                        root_score: best_eval_for_depth,
-                        elapsed: Duration::from_millis(elapsed_time.min(u64::MAX as u128) as u64),
-                        stats: self.search_stats(),
-                        pv: self.last_pv.clone(),
-                    });
-                }
+                self.report_iteration(position);
 
                 if depth == max_depth {
                     break;
@@ -256,6 +248,83 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         }
         best_move
     }
+    pub(super) fn reported_nodes(&self) -> u64 {
+        self.helper_counts
+            .iter()
+            .fold(self.nodes_searched, |n, counter| {
+                n.saturating_add(counter.load(Ordering::Relaxed))
+            })
+    }
+
+    fn report_iteration(&mut self, root: &Position) {
+        if let Some(observer) = &self.observer {
+            if let Some(info) = self.current_search_info(root) {
+                self.next_progress = info.elapsed + Duration::from_secs(1);
+                observer.on_info(&info);
+            }
+        }
+    }
+
+    pub(crate) fn current_search_info(&self, root: &Position) -> Option<SearchInfo> {
+        let score = self.last_root_score?;
+        let mut stats = self.search_stats();
+        stats.nodes = self.reported_nodes();
+        Some(SearchInfo {
+            depth: self.last_completed_depth,
+            root_score: score,
+            hashfull: self.transposition_table.hashfull(),
+            elapsed: self.start_time?.elapsed(),
+            stats,
+            pv: self.display_pv(root, score),
+        })
+    }
+
+    // A TT cutoff can return just the entry's move. Recover only the
+    // continuation supported by exact matching scores, on a private board.
+    // Never search more nodes or change the live move ordering for display.
+    fn display_pv(&self, root: &Position, mut score: f32) -> Vec<Move> {
+        let mut pos = root.clone();
+        let mut history = self.sennichite_detector.clone();
+        let limit = mate_distance(score)
+            .map(|plies| plies.unsigned_abs() as usize)
+            .unwrap_or_else(|| usize::from(self.last_completed_depth))
+            .max(self.last_pv.len());
+        let mut pv = Vec::with_capacity(limit);
+        for ply in 0..limit {
+            let mv = if let Some(&mv) = self.last_pv.get(ply) {
+                mv
+            } else {
+                if history.has_prior_occurrence(&pos) {
+                    break;
+                }
+                let Some(entry) = self.transposition_table.get(self.cache_position_key(&pos))
+                else {
+                    break;
+                };
+                if entry.node_type != NodeType::Exact
+                    || score_from_tt(entry.score, ply as u16) != score
+                    || !self.table_entry_reusable(entry, &pos)
+                {
+                    break;
+                }
+                let Some(mv) = entry.best_move else { break };
+                mv
+            };
+            if !pos.legal_moves().contains(&mv) {
+                break;
+            }
+            let side = pos.side_to_move();
+            pos.do_move(mv);
+            history.record_position_after_move(&pos, side);
+            pv.push(mv);
+            if history.adjudicate(&pos) != SennichiteStatus::None {
+                break;
+            }
+            score = -score;
+        }
+        pv
+    }
+
     fn search_ordered_root(
         &mut self,
         position: &mut Position,
@@ -397,15 +466,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 self.last_pv = best_pv;
                 self.move_ordering
                     .update_history(&best, position, i32::from(depth) * 20);
-                if let Some(observer) = self.observer.clone() {
-                    observer.on_info(&SearchInfo {
-                        depth,
-                        root_score: best_score,
-                        elapsed: self.start_time.unwrap().elapsed(),
-                        stats: self.search_stats(),
-                        pv: self.last_pv.clone(),
-                    });
-                }
+                self.report_iteration(position);
                 if best_score.abs() >= SELECTIVE_SCORE_LIMIT {
                     break 'depths;
                 }

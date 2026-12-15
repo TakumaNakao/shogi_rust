@@ -6,6 +6,7 @@ mod qsearch;
 mod score;
 mod transposition;
 
+pub(crate) use self::score::mate_distance;
 use self::score::*;
 use self::transposition::*;
 use crate::evaluation::{EvaluationContext, Evaluator};
@@ -24,7 +25,7 @@ pub use qsearch::{QsearchLeafKind, QsearchLeafTrace};
 use shogi_core::Move;
 use shogi_lib::Position;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -66,6 +67,9 @@ pub struct ShogiAI<E: Evaluator, const HISTORY_CAPACITY: usize> {
     aspiration_fail_highs: u64,
     aspiration_researches: u64,
     observer: Option<SharedSearchObserver>,
+    next_progress: Duration,
+    helper_counts: Vec<Arc<AtomicU64>>,
+    publish_nodes: Option<Arc<AtomicU64>>,
     search_generation: u32,
     stop_signal: Option<Arc<AtomicBool>>,
     eval_context: Option<EvaluationContext>,
@@ -119,6 +123,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             aspiration_fail_highs: 0,
             aspiration_researches: 0,
             observer: None,
+            next_progress: Duration::from_secs(1),
+            helper_counts: Vec::new(),
+            publish_nodes: None,
             search_generation,
             stop_signal: None,
             eval_context: None,
@@ -424,6 +431,9 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             return false;
         }
         self.next_time_check_nodes = self.nodes_searched + TIME_CHECK_NODE_INTERVAL;
+        if let Some(counter) = &self.publish_nodes {
+            counter.store(self.nodes_searched, Ordering::Relaxed);
+        }
 
         if self
             .stop_signal
@@ -433,11 +443,23 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             return true;
         }
 
-        if let (Some(start), Some(limit)) = (self.start_time, self.time_limit) {
-            start.elapsed() >= limit
-        } else {
-            false
+        if let Some(start) = self.start_time {
+            let elapsed = start.elapsed();
+            if self.time_limit.is_some_and(|limit| elapsed >= limit) {
+                return true;
+            }
+            if let Some(observer) = &self.observer {
+                if elapsed >= self.next_progress {
+                    self.next_progress = elapsed + Duration::from_secs(1);
+                    observer.on_progress(
+                        elapsed,
+                        self.reported_nodes(),
+                        self.transposition_table.hashfull(),
+                    );
+                }
+            }
         }
+        false
     }
 
     fn search_ordering_score(&self, position: &Position, mv: Move) -> i32 {
@@ -1132,5 +1154,50 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn displayed_pv_only_follows_legal_exact_matching_entries() {
+        let root = Position::default();
+        let first = root.legal_moves()[0];
+        let mut child = root.clone();
+        child.do_move(first);
+        let reply = child.legal_moves()[0];
+        let mut ai = ShogiAI::<_, 256>::new(ZeroEvaluator);
+        ai.sennichite_detector.record_initial_position(&root);
+        ai.start_time = Some(Instant::now());
+        ai.last_completed_depth = 10;
+        ai.last_root_score = Some(13.0);
+        ai.last_pv = vec![first];
+        for (mv, score, node_type, generation, extend) in [
+            (reply, -13.0, NodeType::Exact, 0, true),
+            (reply, 13.0, NodeType::Exact, 0, false),
+            (reply, -13.0, NodeType::LowerBound, 0, false),
+            (reply, -13.0, NodeType::Exact, 1, false),
+            (first, -13.0, NodeType::Exact, 0, false),
+        ] {
+            ai.transposition_table.insert(
+                child.key(),
+                TranspositionEntry {
+                    score,
+                    depth: 9,
+                    node_type,
+                    best_move: Some(mv),
+                    generation,
+                },
+            );
+            let pv = ai.current_search_info(&root).unwrap().pv;
+            assert_eq!(
+                pv,
+                if extend {
+                    vec![first, reply]
+                } else {
+                    vec![first]
+                }
+            );
+            assert_eq!(ai.last_pv(), &[first]);
+            assert_eq!(ai.nodes_searched(), 0);
+            assert_eq!(ai.sennichite_detector.len(), 1);
+        }
     }
 }

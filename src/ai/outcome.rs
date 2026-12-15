@@ -60,6 +60,8 @@ pub struct SearchStats {
 pub struct SearchInfo {
     pub depth: u8,
     pub root_score: f32,
+    /// Occupancy of the main transposition table in per mille.
+    pub hashfull: u16,
     pub elapsed: Duration,
     pub stats: SearchStats,
     pub pv: Vec<Move>,
@@ -67,6 +69,7 @@ pub struct SearchInfo {
 
 pub trait SearchObserver: Send + Sync {
     fn on_info(&self, info: &SearchInfo);
+    fn on_progress(&self, _elapsed: Duration, _nodes: u64, _hashfull: u16) {}
 }
 
 impl<F> SearchObserver for F

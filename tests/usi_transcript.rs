@@ -352,6 +352,7 @@ fn usi_forced_mate_keeps_the_known_mating_move() {
     engine.send("go depth 3");
     let (bestmove, lines) = engine.expect_bestmove();
     assert_eq!("S*5g", bestmove);
+    assert!(lines.iter().any(|l| l.contains("score mate ")), "{lines:?}");
     assert_eq!(
         1,
         lines
@@ -392,5 +393,84 @@ fn usi_replaces_search_jobs_serially_and_joins_on_quit() {
     );
 
     engine.send("go infinite");
+    engine.quit();
+}
+
+#[test]
+fn usi_reports_speed_hash_and_legal_pv_across_threads() {
+    let weight = TinyWeight::create();
+    let mut engine = EngineProcess::spawn();
+    engine.handshake();
+    engine.configure_evaluator(&weight);
+    for threads in [1, 2, 1] {
+        engine.send(&format!("setoption name Threads value {threads}"));
+        engine.send("position startpos");
+        engine.send("go depth 3");
+        let (bestmove, lines) = engine.expect_bestmove();
+        let mut nodes = 0;
+        let mut first = None;
+        for line in lines.iter().filter(|line| line.starts_with("info depth ")) {
+            let t: Vec<_> = line.split_whitespace().collect();
+            let field = |name| {
+                t[t.iter().position(|&f| f == name).unwrap() + 1]
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            assert!(field("nodes") >= nodes);
+            nodes = field("nodes");
+            assert_eq!(field("nps"), nodes * 1000 / field("time").max(1));
+            assert!(field("hashfull") <= 1000);
+            let pv = &t[t.iter().position(|&f| f == "pv").unwrap() + 1..];
+            first = pv.first().copied();
+            let mut position = Position::default();
+            for token in pv {
+                let mv = parse_usi_move_for_color(token, position.side_to_move()).unwrap();
+                assert!(position.legal_moves().contains(&mv), "{line}");
+                position.do_move(mv);
+            }
+        }
+        assert!(nodes > 0);
+        assert_eq!(first, Some(bestmove.as_str()));
+    }
+    engine.quit();
+}
+
+#[test]
+fn usi_declarations_are_opt_in_and_analysis_waits_for_stop() {
+    let weight = TinyWeight::create();
+    let mut engine = EngineProcess::spawn();
+    assert!(engine
+        .handshake()
+        .iter()
+        .any(|s| s.starts_with("option name EnteringKingRule type combo default NoEnteringKing ")));
+    engine.configure_evaluator(&weight);
+    engine.send("setoption name MaxDepth value 1");
+    engine.send("position sfen 9/3GK4/PPPPPPPPP/9/9/9/9/9/4k4 b 2RB3P 1");
+    engine.send("go depth 1");
+    assert_ne!("win", engine.expect_bestmove().0);
+    engine.send("setoption name EnteringKingRule value CSARule27");
+    engine.send("go depth 1");
+    assert_eq!("win", engine.expect_bestmove().0);
+    engine.send("go infinite");
+    engine.read_until("info depth 1 ");
+    assert!(matches!(
+        engine.stdout_lines.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    engine.send("stop");
+    assert_ne!("win", engine.expect_bestmove().0);
+    engine.send("setoption name EnteringKingRule value ShogiHome24");
+    engine.send("position sfen 9/3GK4/PPPPPPPPP/9/9/9/9/9/4k4 b 2R2BP 1");
+    engine.send("go depth 1");
+    assert_eq!("win", engine.expect_bestmove().0);
+    engine.send("setoption name EnteringKingRule value TryRule");
+    engine.send("position sfen 9/4K4/9/9/9/9/9/9/4k4 b - 1");
+    engine.send("go depth 1");
+    assert_eq!("5b5a", engine.expect_bestmove().0);
+    engine.send("go mate 100");
+    assert_eq!(
+        vec!["checkmate notimplemented"],
+        engine.read_until("checkmate ")
+    );
     engine.quit();
 }

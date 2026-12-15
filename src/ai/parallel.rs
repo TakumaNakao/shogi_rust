@@ -102,7 +102,7 @@ where
 
         let evaluator = self.evaluator.clone();
         let generation = self.search_generation;
-        let observer = self.observer.clone();
+        let report_workers = self.observer.is_some();
         let game_history = self.sennichite_detector.clone();
 
         let parallel_result = catch_unwind(AssertUnwindSafe(|| {
@@ -116,6 +116,11 @@ where
                     let worker_stop_signal = stop_signal.clone();
                     let worker_history = game_history.clone();
                     let mut worker_position = root_position.clone();
+                    let counter = report_workers.then(|| {
+                        let counter = Arc::new(AtomicU64::new(0));
+                        self.helper_counts.push(counter.clone());
+                        counter
+                    });
                     match thread::Builder::new()
                         .stack_size(SEARCH_THREAD_STACK_BYTES)
                         .spawn_scoped(scope, move || {
@@ -126,6 +131,7 @@ where
                             );
                             worker.sennichite_detector = worker_history;
                             worker.set_emit_info(false);
+                            worker.publish_nodes = counter;
                             worker.set_stop_signal(Some(worker_stop_signal.clone()));
                             let worker_result = catch_unwind(AssertUnwindSafe(|| {
                                 worker.find_best_move_with_root_offset(
@@ -138,7 +144,12 @@ where
                                 )
                             }));
                             match worker_result {
-                                Ok(best_move) => Ok((best_move, worker)),
+                                Ok(best_move) => {
+                                    if let Some(counter) = &worker.publish_nodes {
+                                        counter.store(worker.nodes_searched, Ordering::Relaxed);
+                                    }
+                                    Ok((best_move, worker))
+                                }
                                 Err(_) => {
                                     worker_stop_signal.store(true, Ordering::Relaxed);
                                     Err(())
@@ -154,7 +165,6 @@ where
                     }
                 }
 
-                self.set_search_observer(observer);
                 let main_result = catch_unwind(AssertUnwindSafe(|| {
                     self.find_best_move_with_root_offset(
                         position,
@@ -190,6 +200,8 @@ where
             })
         }));
 
+        // After joining, search_stats already contains each worker exactly once.
+        self.helper_counts.clear();
         if owns_stop_signal {
             self.stop_signal = None;
         }

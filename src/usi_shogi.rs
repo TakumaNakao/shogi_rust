@@ -1,4 +1,5 @@
 use crate::ai::{SearchInfo, SearchLimits, SearchObserver, ShogiAI};
+use crate::entering_king::{Declaration, EnteringKingRule};
 use crate::evaluation::{EngineEvaluator, HybridNnueEvaluator};
 use crate::sennichite::GameHistory;
 use shogi_core::{Color, Move};
@@ -6,7 +7,7 @@ use shogi_lib::Position;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,7 +59,16 @@ fn emit_search_response(best_move: Option<Move>, message: Option<&str>) {
     let _ = io::stdout().flush();
 }
 
-struct UsiSearchObserver;
+#[derive(Default)]
+struct UsiSearchObserver {
+    last_info_nodes: AtomicU64,
+}
+
+fn usi_statistics(elapsed: Duration, nodes: u64, hashfull: u16) -> String {
+    let ms = elapsed.as_millis();
+    let nps = u128::from(nodes) * 1000 / ms.max(1);
+    format!("time {ms} nodes {nodes} nps {nps} hashfull {hashfull}")
+}
 
 impl SearchObserver for UsiSearchObserver {
     fn on_info(&self, info: &SearchInfo) {
@@ -69,19 +79,30 @@ impl SearchObserver for UsiSearchObserver {
             .map(format_move_usi)
             .collect::<Vec<_>>()
             .join(" ");
-        println!(
-            "info depth {} score cp {} time {} nodes {} pv {}",
-            info.depth,
-            usi_display_score_cp(info.root_score),
-            info.elapsed.as_millis(),
-            info.stats.nodes,
-            pv
-        );
+        let score = match crate::ai::mate_distance(info.root_score) {
+            Some(plies) => format!("mate {plies}"),
+            None => format!("cp {}", usi_display_score_cp(info.root_score)),
+        };
+        let stats = usi_statistics(info.elapsed, info.stats.nodes, info.hashfull);
+        println!("info depth {} score {score} {stats} pv {pv}", info.depth);
+        self.last_info_nodes
+            .store(info.stats.nodes, Ordering::Relaxed);
+        let _ = io::stdout().flush();
+    }
+
+    fn on_progress(&self, elapsed: Duration, nodes: u64, hashfull: u16) {
+        println!("info {}", usi_statistics(elapsed, nodes, hashfull));
         let _ = io::stdout().flush();
     }
 }
 
+fn declare() {
+    println!("bestmove win");
+    let _ = io::stdout().flush();
+}
+
 struct SearchJob {
+    finish: Option<std::sync::mpsc::Sender<()>>,
     generation: u64,
     stop_signal: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
@@ -90,6 +111,7 @@ struct SearchJob {
 impl SearchJob {
     fn stop_and_join(self) {
         self.stop_signal.store(true, Ordering::Relaxed);
+        drop(self.finish);
         if self.handle.join().is_err() {
             eprintln!(
                 "info string Search job {} terminated without a response",
@@ -101,6 +123,8 @@ impl SearchJob {
 
 struct UsiEngine {
     position: Position,
+    valid_position: bool,
+    entering_king_rule: EnteringKingRule,
     game_history: GameHistory,
     search_job: Option<SearchJob>,
     next_search_generation: u64,
@@ -121,6 +145,8 @@ impl UsiEngine {
         game_history.record_initial_position(&position);
         UsiEngine {
             position,
+            valid_position: true,
+            entering_king_rule: EnteringKingRule::Disabled,
             game_history,
             search_job: None,
             next_search_generation: 1,
@@ -139,7 +165,8 @@ impl UsiEngine {
         loop {
             self.reap_finished_search();
             let mut input = String::new();
-            if io::stdin().lock().read_line(&mut input).is_err() {
+            if !matches!(io::stdin().lock().read_line(&mut input), Ok(n) if n > 0) {
+                self.handle_stop();
                 break;
             }
 
@@ -153,7 +180,7 @@ impl UsiEngine {
                     "usinewgame" => self.handle_usinewgame(),
                     "position" => self.handle_position(&tokens),
                     "go" => self.handle_go(&tokens),
-                    "stop" => self.handle_stop(),
+                    "stop" | "gameover" => self.handle_stop(),
                     "quit" => {
                         self.handle_stop();
                         break;
@@ -168,6 +195,7 @@ impl UsiEngine {
         println!("id name {}", ENGINE_NAME);
         println!("id author {}", ENGINE_AUTHOR);
         println!("option name EvalFile type string default");
+        println!("option name EnteringKingRule type combo default NoEnteringKing var NoEnteringKing var ShogiHome24 var CSARule27 var TryRule");
         println!("option name ResidualEvalFile type string default");
         println!("option name ResidualScale type string default 1.0");
         println!(
@@ -195,6 +223,7 @@ impl UsiEngine {
 
     fn rebuild_ai(&mut self) {
         let Some(eval_path) = self.eval_file_path.clone() else {
+            *self.ai.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         };
         let started_at = Instant::now();
@@ -233,6 +262,7 @@ impl UsiEngine {
                 }
             }
             Err(e) => {
+                *self.ai.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 eprintln!(
                     "info string Error: Failed to load evaluation files. Error: {}",
                     e
@@ -244,22 +274,29 @@ impl UsiEngine {
     fn handle_setoption(&mut self, tokens: &[&str]) {
         if tokens.get(1) == Some(&"name") && tokens.get(3) == Some(&"value") {
             match tokens.get(2) {
-                Some(&"EvalFile") => {
-                    if let Some(path_str) = tokens.get(4) {
-                        let path = PathBuf::from(path_str);
-                        if self.eval_file_path.as_ref() != Some(&path) {
-                            self.eval_file_path = Some(path);
-                            self.eval_dirty = true;
-                        }
-                    }
+                Some(&"EnteringKingRule") => {
+                    self.entering_king_rule = tokens
+                        .get(4)
+                        .and_then(|name| name.parse().ok())
+                        .unwrap_or_else(|| {
+                            println!(
+                                "info string Unknown EnteringKingRule, disabling declarations"
+                            );
+                            EnteringKingRule::Disabled
+                        });
                 }
-                Some(&"ResidualEvalFile") => {
-                    if let Some(path_str) = tokens.get(4) {
-                        let path = PathBuf::from(path_str);
-                        if self.residual_eval_file_path.as_ref() != Some(&path) {
-                            self.residual_eval_file_path = Some(path);
-                            self.eval_dirty = true;
-                        }
+                Some(&"EvalFile" | &"ResidualEvalFile") => {
+                    let value = tokens[4..].join(" ");
+                    let path =
+                        (!value.is_empty() && value != "<empty>").then(|| PathBuf::from(value));
+                    let target = if tokens[2] == "EvalFile" {
+                        &mut self.eval_file_path
+                    } else {
+                        &mut self.residual_eval_file_path
+                    };
+                    if *target != path {
+                        *target = path;
+                        self.eval_dirty = true;
                     }
                 }
                 Some(&"ResidualScale") => {
@@ -275,14 +312,14 @@ impl UsiEngine {
                 Some(&"MaxDepth") => {
                     if let Some(val_str) = tokens.get(4) {
                         if let Ok(val) = val_str.parse::<u8>() {
-                            self.max_depth = val;
+                            self.max_depth = val.clamp(1, 100);
                         }
                     }
                 }
                 Some(&"SearchTimeLimit") => {
                     if let Some(val_str) = tokens.get(4) {
                         if let Ok(val) = val_str.parse::<u64>() {
-                            self.search_time_limit = val;
+                            self.search_time_limit = val.clamp(100, 300_000);
                         }
                     }
                 }
@@ -301,6 +338,7 @@ impl UsiEngine {
     fn handle_usinewgame(&mut self) {
         self.handle_stop();
         self.position = Position::default();
+        self.valid_position = true;
         self.game_history.clear();
         self.game_history.record_initial_position(&self.position);
         if let Some(ai_instance) = self
@@ -315,7 +353,9 @@ impl UsiEngine {
 
     fn handle_position(&mut self, tokens: &[&str]) {
         let specification = tokens.get(1..).unwrap_or_default().join(" ");
+        self.valid_position = false;
         if let Some((position, history)) = position_and_history_from_sfen_or_usi(&specification) {
+            self.valid_position = true;
             self.position = position;
             self.game_history = history;
         }
@@ -327,6 +367,8 @@ impl UsiEngine {
         let mut byoyomi: Option<u64> = None;
         let mut black_time: Option<u64> = None;
         let mut white_time: Option<u64> = None;
+        let mut increment = None;
+        let mut max_nodes = None;
         let mut infinite = false;
 
         let mut i = 1;
@@ -335,6 +377,19 @@ impl UsiEngine {
                 "depth" => {
                     if let Some(value) = tokens.get(i + 1).and_then(|value| value.parse().ok()) {
                         max_depth = value;
+                    }
+                    i += 2;
+                }
+                "nodes" => {
+                    max_nodes = tokens
+                        .get(i + 1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n > 0);
+                    i += 2;
+                }
+                "binc" | "winc" => {
+                    if (tokens[i] == "binc") == (self.position.side_to_move() == Color::Black) {
+                        increment = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok());
                     }
                     i += 2;
                 }
@@ -371,11 +426,15 @@ impl UsiEngine {
                 Color::Black => black_time,
                 Color::White => white_time,
             };
-            match (side_time, byoyomi) {
+            match (side_time, byoyomi.or(increment)) {
                 (Some(main_time), Some(byoyomi)) => {
                     let main_slice = main_time / 30;
                     let byoyomi_slice = byoyomi.saturating_mul(8) / 10;
-                    Some((main_slice + byoyomi_slice).clamp(100, self.search_time_limit))
+                    Some(
+                        main_slice
+                            .saturating_add(byoyomi_slice)
+                            .clamp(100, self.search_time_limit),
+                    )
                 }
                 (Some(main_time), None) => {
                     Some((main_time / 30).clamp(100, self.search_time_limit))
@@ -386,15 +445,38 @@ impl UsiEngine {
         };
 
         SearchLimits {
-            max_depth,
+            max_depth: max_depth.clamp(1, 100),
             time_limit: time_limit_ms.map(Duration::from_millis),
-            max_nodes: None,
+            max_nodes,
         }
     }
 
     fn handle_go(&mut self, tokens: &[&str]) {
         self.stop_active_search();
 
+        if tokens.get(1) == Some(&"mate") {
+            println!("checkmate notimplemented");
+            return;
+        }
+        if !self.valid_position {
+            emit_search_response(None, Some("Error: Invalid position"));
+            return;
+        }
+        let analysis = tokens.contains(&"infinite");
+        let rule = if analysis || tokens.contains(&"ponder") {
+            EnteringKingRule::Disabled
+        } else {
+            self.entering_king_rule
+        };
+        let declaration = rule.declaration(&self.position);
+        if declaration == Declaration::Win {
+            declare();
+            return;
+        }
+        if let Some(mv) = rule.try_move(&self.position) {
+            emit_search_response(Some(mv), None);
+            return;
+        }
         if self
             .ai
             .lock()
@@ -426,7 +508,20 @@ impl UsiEngine {
         let stop_signal = Arc::new(AtomicBool::new(false));
         let thread_stop_signal = stop_signal.clone();
         let ai = self.ai.clone();
-        let threads = self.threads;
+        // The library enforces an exact node budget only in single-thread mode.
+        let threads = if limits.max_nodes.is_some() {
+            1
+        } else {
+            self.threads
+        };
+        // Even a solved position must wait for stop during unbounded analysis.
+        let (finish, wait) = if analysis && !tokens.contains(&"depth") && !tokens.contains(&"nodes")
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let spawn_fallback = position.legal_moves().first().copied();
         let recovery_position = position.clone();
         let generation = self.next_search_generation;
@@ -436,6 +531,7 @@ impl UsiEngine {
             .name(format!("usi-search-{generation}"))
             .stack_size(SEARCH_THREAD_STACK_BYTES)
             .spawn(move || {
+                let mut take_draw = false;
                 let response = catch_unwind(AssertUnwindSafe(|| {
                     let mut ai_lock = ai.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     let Some(thinking_ai) = ai_lock.as_mut() else {
@@ -446,12 +542,29 @@ impl UsiEngine {
                     };
 
                     thinking_ai.set_stop_signal(Some(thread_stop_signal.clone()));
-                    thinking_ai.set_search_observer(Some(Arc::new(UsiSearchObserver)));
+                    let observer = Arc::new(UsiSearchObserver::default());
+                    thinking_ai.set_search_observer(Some(observer.clone()));
                     let search_result = catch_unwind(AssertUnwindSafe(|| {
                         thinking_ai.search_parallel(&mut position, limits, threads)
                     }));
                     let best_move = match search_result {
-                        Ok(outcome) => outcome.best_move(),
+                        Ok(outcome) => {
+                            // Include unfinished-iteration work and all joined helpers.
+                            if !outcome.failed
+                                && observer.last_info_nodes.load(Ordering::Relaxed)
+                                    != outcome.stats.nodes
+                            {
+                                if let Some(info) = thinking_ai.current_search_info(&position) {
+                                    observer.on_info(&info);
+                                }
+                            }
+                            // In ShogiHome 24-point mode the GUI adjudicates
+                            // bestmove win as a draw at 24..=30 points.
+                            take_draw = declaration == Declaration::Draw
+                                && !outcome.failed
+                                && thinking_ai.last_root_score().is_some_and(|v| v <= 0.0);
+                            outcome.best_move()
+                        }
                         Err(_) => {
                             thread_stop_signal.store(true, Ordering::Relaxed);
                             position = recovery_position.clone();
@@ -487,12 +600,20 @@ impl UsiEngine {
                         )
                     }
                 };
-                emit_search_response(best_move, message);
+                if let Some(wait) = wait {
+                    let _ = wait.recv();
+                }
+                if take_draw && message.is_none() {
+                    declare();
+                } else {
+                    emit_search_response(best_move, message);
+                }
             });
 
         match spawn_result {
             Ok(handle) => {
                 self.search_job = Some(SearchJob {
+                    finish,
                     generation,
                     stop_signal,
                     handle,
@@ -575,6 +696,27 @@ mod tests {
         assert_eq!(
             SennichiteStatus::None,
             engine.game_history.adjudicate(&engine.position)
+        );
+    }
+
+    #[test]
+    fn statistics_and_time_limits_handle_short_intervals() {
+        assert_eq!(
+            usi_statistics(Duration::ZERO, 12, 39),
+            "time 0 nodes 12 nps 12000 hashfull 39"
+        );
+        let mut engine = UsiEngine::new();
+        let limits = engine.parse_go_limits(&[
+            "go", "nodes", "2345", "btime", "3000", "binc", "500", "winc", "2000",
+        ]);
+        assert_eq!(limits.max_nodes, Some(2345));
+        assert_eq!(limits.time_limit_ms(), Some(500));
+        engine.handle_position(&["position", "startpos", "moves", "7g7f"]);
+        assert_eq!(
+            engine
+                .parse_go_limits(&["go", "wtime", "3000", "binc", "500", "winc", "2000"])
+                .time_limit_ms(),
+            Some(1700)
         );
     }
 }
