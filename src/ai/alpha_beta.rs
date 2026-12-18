@@ -139,7 +139,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         // With no move from a previous iteration, spend one ply less
         // inside the tree. Keep the full depth for evasions and passes.
         let depth = if self.selective_search
-            && depth >= 4
+            && (depth >= 4 || (depth == 3 && !pv_node))
             && tt_best_move.is_none()
             && !in_check
             && !self.null_search
@@ -150,7 +150,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             depth
         };
         let prune = self.selective_search
-            && ply_from_root > 1
+            && ply_from_root > 0
             && !pv_node
             && !in_check
             && alpha.abs().max(beta.abs()) < SELECTIVE_SCORE_LIMIT;
@@ -253,8 +253,8 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         // Only a recent exact score or lower bound can justify an
         // extension. Limit extensions along one path, including evasions.
         let singular = if self.selective_search
-            && depth >= 6
-            && self.singular_used < 3
+            && depth >= 5
+            && self.singular_used < 5
             && !self.null_search
             && ply_from_root >= 1
         {
@@ -611,6 +611,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
         } else {
             None
         };
+        let attacked = fast_history.then(|| position.last_piece_attacks());
         let mut scored_moves = Vec::with_capacity(moves.len());
         for mv in moves.iter() {
             let gives_check = position.is_check_move(*mv);
@@ -620,17 +621,39 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             } else {
                 self.search_ordering_score_given_check(position, *mv, gives_check)
             };
-            // Separate sound and losing exchanges before inserting
-            // killers. The table move retains absolute priority.
-            let score = if fast_history && position.piece_at(mv.to()).is_some() {
-                if position.move_exchange_loses(*mv, -50, get_piece_value) {
-                    score / 40 - 2600
-                } else {
-                    score.max(18000)
+            // Keep sound captures before killers, even when the attacker
+            // is valuable. Score the full exchange once for both thresholds.
+            let mut score = score;
+            if let Some(attacked) = &attacked {
+                if position.piece_at(mv.to()).is_some() {
+                    let recapture = position
+                        .last_move()
+                        .is_some_and(|last| last.to() == mv.to());
+                    let gain = position
+                        .capture_exchange_value(*mv, get_piece_value)
+                        .expect("a generated capture has both source and victim");
+                    score = if gain < -50 {
+                        score / 40 - 2600 + if recapture { 2500 } else { 0 }
+                    } else {
+                        18000
+                            + score.max(18000) / 6
+                            + if gain >= 100 { 15000 } else { 0 }
+                            + if recapture { 9000 } else { 0 }
+                            + if gives_check { 6500 } else { 0 }
+                    };
+                } else if !gives_check {
+                    // Only consider attacks by the last piece as an ordering hint.
+                    // No move is discarded on this basis.
+                    if attacked(mv.to()) {
+                        if position.move_exchange_loses(*mv, -75, get_piece_value) {
+                            score -= 3400;
+                        }
+                    } else if let Some(from) = mv.from().filter(|&sq| attacked(sq)) {
+                        let value = get_piece_value(position.piece_at(from).unwrap().piece_kind());
+                        score += (value * 5 - 500).clamp(0, 4800);
+                    }
                 }
-            } else {
-                score
-            };
+            }
             scored_moves.push((*mv, score, gives_check));
         }
         scored_moves.sort_unstable_by_key(|a| -a.1);

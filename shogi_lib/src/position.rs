@@ -94,6 +94,27 @@ impl Position {
                 .is_some_and(|state| !state.attack_info.checkers().is_empty())
     }
 
+    /// Geometric attacks of the last piece moved, including the first blocker.
+    /// The initial position and a hypothetical pass have no such piece.
+    pub fn last_piece_attacks(&self) -> impl Fn(Square) -> bool {
+        let targets = self
+            .last_move()
+            .and_then(|mv| {
+                let square = mv.to();
+                let piece = self.piece_at(square)?;
+                (piece.color() != self.side_to_move()).then(|| {
+                    ATTACK_TABLE.attack(
+                        piece.piece_kind(),
+                        square,
+                        piece.color(),
+                        &self.occupied_bitboard(),
+                    )
+                })
+            })
+            .unwrap_or_else(Bitboard::empty);
+        move |square| targets.contains(square)
+    }
+
     pub fn is_check_move(&self, m: Move) -> bool {
         match m {
             Move::Normal { from, to, promote } => {
@@ -734,6 +755,26 @@ mod tests {
             assert_eq!(593, perft(&mut pos, 1));
             assert_eq!(105677, perft(&mut pos, 2));
         }
+    }
+
+    #[test]
+    fn last_piece_attacks_follow_the_move_and_undo() {
+        let mut pos = Position::default();
+        let pawn = Move::Normal {
+            from: Square::SQ_7G,
+            to: Square::SQ_7F,
+            promote: false,
+        };
+        assert!(!pos.last_piece_attacks()(Square::SQ_7E));
+        pos.do_move(pawn);
+        assert!(pos.last_piece_attacks()(Square::SQ_7E));
+        assert!(!pos.last_piece_attacks()(Square::SQ_7G));
+        pos.do_null_move();
+        assert!(!pos.last_piece_attacks()(Square::SQ_7E));
+        pos.undo_null_move();
+        assert!(pos.last_piece_attacks()(Square::SQ_7E));
+        pos.undo_move(pawn);
+        assert!(!pos.last_piece_attacks()(Square::SQ_7E));
     }
 
     #[allow(clippy::bool_assert_comparison)]
