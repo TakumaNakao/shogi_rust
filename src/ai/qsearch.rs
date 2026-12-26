@@ -354,8 +354,22 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             let generated = moves.len();
             (moves, generated)
         } else {
-            let (mut moves, generated) =
+            let (mut moves, mut generated) =
                 self.obtain_quiescence_moves(position, precomputed_moves, quiescence_ply);
+            // Consider safe quiet promotions on the first two plies. The
+            // margin covers the promotion gain plus a positional allowance.
+            if self.selective_search
+                && quiescence_ply <= 1
+                && stand_pat_score.is_some_and(|v| v + 625.0 > alpha)
+            {
+                let extra = position.quiet_promotions();
+                generated += extra.len();
+                for mv in extra {
+                    if !position.move_exchange_loses(mv, 0, get_piece_value) {
+                        moves.push(mv);
+                    }
+                }
+            }
             if self.selective_search && quiescence_ply >= 3 {
                 if let Some(last) = position.last_move() {
                     moves.retain(|mv| mv.to() == last.to() || position.is_check_move(*mv));

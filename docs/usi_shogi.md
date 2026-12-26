@@ -35,7 +35,7 @@ ShogiHome v1.30.0 のローカル対局では、対局ダイアログで持将�
 
 ```text
 usi
-setoption name EvalFile value /path/to/policy_weights_halfkp64_tactical_v2.8.0.binary
+setoption name EvalFile value /path/to/policy_weights_halfkp64_tactical_v2.8.1.binary
 setoption name EnteringKingRule value CSARule27
 setoption name Threads value 1
 isready

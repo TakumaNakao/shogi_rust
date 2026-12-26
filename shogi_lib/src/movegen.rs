@@ -7,6 +7,104 @@ use shogi_core::{Color, Hand, Move, Piece, PieceKind, Square};
 const MAX_LEGAL_MOVES: usize = 593;
 
 impl Position {
+    /// Local relationships for ordering non-captures without promotion or check.
+    /// The caller supplies a legal quiet move in this position. The 15 indices
+    /// correspond to the recorded-move model used by selective search.
+    pub fn quiet_patterns(&self, mv: Move) -> [u16; 15] {
+        let side = self.side_to_move();
+        let to = mv.to();
+        let (piece, from, drop) = match mv {
+            Move::Normal { from, .. } => (self.piece_at(from).unwrap(), from, 0),
+            Move::Drop { piece, .. } => (piece, to, 1),
+        };
+        let kind = piece.piece_kind();
+        let atom = kind.array_index() as u16 + 14 * drop;
+        let occ = self.occupied_bitboard() & !Bitboard::single(from);
+        let attacks = ATTACK_TABLE.attack(kind, to, side, &occ);
+        let targets = attacks & self.player_bitboard(side.flip());
+        let best = |pieces: Bitboard| {
+            let mut prize = 0;
+            for sq in pieces {
+                let code = match self.piece_at(sq).unwrap().piece_kind() {
+                    PieceKind::Pawn => 1,
+                    PieceKind::Lance | PieceKind::Knight => 2,
+                    PieceKind::Bishop | PieceKind::ProBishop => 5,
+                    PieceKind::Rook | PieceKind::ProRook => 6,
+                    PieceKind::King => 7,
+                    PieceKind::Gold | PieceKind::Silver => 4,
+                    _ => 3,
+                };
+                prize = prize.max(code);
+            }
+            prize
+        };
+        let us = self.king_position(side).unwrap_or(to);
+        let them = self.king_position(side.flip()).unwrap_or(to);
+        let from_danger = drop == 0 && !self.attackers_to(side.flip(), from, &occ).is_empty();
+        let defenders = (self.attackers_to(side, to, &occ) & occ).count().min(2) as u16;
+        let attackers = self.attackers_to(side.flip(), to, &occ).count().min(2) as u16;
+        let danger = defenders + attackers * 3 + u16::from(from_danger) * 9;
+        let prev = self.last_move().map(|m| m.to());
+        let hit_last = prev.is_some_and(|sq| attacks.contains(sq));
+        let last = prev.unwrap_or(them);
+        let rank = |s: Square| {
+            if side == Color::Black {
+                u16::from(s.rank()) - 1
+            } else {
+                9 - u16::from(s.rank())
+            }
+        };
+        let dx = |a: Square, b: Square| u16::from(a.file().abs_diff(b.file()));
+        let d = |a: Square, b: Square| dx(a, b).max(rank(a).abs_diff(rank(b)));
+        let rel = |a: Square, b: Square| dx(a, b) * 17 + 8 + rank(a) - rank(b);
+        let hand = drop * 81;
+        let file = to.file().min(10 - to.file()) as u16 - 1;
+        let threat = best(targets) + 8 * u16::from(hit_last) + 16 * u16::from(targets.count() >= 2);
+        let own_area = ATTACK_TABLE.ou.attack(us, side);
+        let their_area = ATTACK_TABLE.ou.attack(them, side.flip());
+        let cover = (attacks & own_area).count().min(3) as u16;
+        let pressure = (attacks & their_area).count().min(3) as u16;
+        let near = cover * 4 + pressure;
+        let zone = (self.ply() / 40).min(3);
+        let contacts = (attacks & self.player_bitboard(side) & occ).count().min(3) as u16;
+        [
+            162 * atom + hand + 9 * file + rank(to),
+            5000 + 153 * atom + rel(to, from),
+            10000 + 153 * atom + rel(to, us),
+            15000 + 153 * atom + rel(to, them),
+            20000 + 153 * atom + rel(to, last),
+            25000 + 18 * atom + danger,
+            26000 + 32 * atom + threat,
+            27000 + 18 * threat + danger,
+            28000 + 16 * atom + near,
+            29000 + 16 * threat + near,
+            30000 + 36 * atom + 9 * zone + rank(to),
+            32000 + 81 * atom + d(to, us) * 9 + d(from, us),
+            35000 + 81 * atom + d(to, them) * 9 + d(from, them),
+            38000 + 81 * atom + d(to, last) * 9 + d(from, last),
+            41000 + 72 * atom + 18 * contacts + danger,
+        ]
+    }
+
+    /// Legal noncapturing pawn, rook and bishop promotions that do not
+    /// give check. Evasions are already handled by the full move generator.
+    pub fn quiet_promotions(&self) -> ArrayVec<Move, MAX_LEGAL_MOVES> {
+        let mut moves = ArrayVec::new();
+        if self.in_check() {
+            return moves;
+        }
+        let empty = !self.occupied_bitboard();
+        self.generate_for_fu(&mut moves, &empty);
+        self.generate_for_hi(&mut moves, &empty);
+        self.generate_for_ka(&mut moves, &empty);
+        moves.retain(|mv| {
+            matches!(mv, Move::Normal { promote: true, .. })
+                && self.is_legal(*mv)
+                && !self.is_check_move(*mv)
+        });
+        moves
+    }
+
     pub fn legal_moves(&self) -> ArrayVec<Move, MAX_LEGAL_MOVES> {
         let mut av = ArrayVec::new();
         if self.in_check() {
@@ -1006,6 +1104,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quiet_promotions_match_full_legal_generation() {
+        let mut observed = [false; 3];
+        for sfen in include_str!("../../converted_records2016_10818.sfen").lines() {
+            let pos = Position::new(PartialPosition::from_usi(&format!("sfen {sfen}")).unwrap());
+            let actual = pos.quiet_promotions();
+            if pos.in_check() {
+                assert!(actual.is_empty());
+                continue;
+            }
+            let mut expected = pos.legal_moves();
+            expected.retain(|mv| {
+                let Move::Normal {
+                    from,
+                    to,
+                    promote: true,
+                } = *mv
+                else {
+                    return false;
+                };
+                if pos.piece_at(to).is_some() || pos.is_check_move(*mv) {
+                    return false;
+                }
+                let i = match pos.piece_at(from).unwrap().piece_kind() {
+                    PieceKind::Pawn => 0,
+                    PieceKind::Bishop => 1,
+                    PieceKind::Rook => 2,
+                    _ => return false,
+                };
+                observed[i] = true;
+                true
+            });
+            assert_eq!(
+                sorted_move_debug(expected),
+                sorted_move_debug(actual),
+                "{sfen}"
+            );
+        }
+        assert_eq!(observed, [true; 3]);
     }
 
     #[test]

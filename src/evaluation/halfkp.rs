@@ -24,6 +24,10 @@ pub struct HalfKpModel {
     pub(super) out_b: f32,
     pub(super) use_avx2: bool,
     pub(super) row_major_avx2: bool,
+    #[cfg(feature = "halfkp64")]
+    pub(super) residual: Option<Box<super::residual::Residual>>,
+    #[cfg(feature = "halfkp64")]
+    pub(super) contacts: Option<super::contacts::Pairs>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +52,8 @@ pub struct HalfKpSearchContext {
 pub(super) struct HalfKpFrame {
     pub(super) black: HalfKpAccumulator,
     pub(super) white: HalfKpAccumulator,
+    #[cfg(feature = "halfkp64")]
+    links: super::contacts::State,
 }
 
 #[derive(Clone)]
@@ -82,6 +88,10 @@ impl HalfKpModel {
             out_b: flat.out_b,
             use_avx2: halfkp_avx2_available(),
             row_major_avx2: false,
+            #[cfg(feature = "halfkp64")]
+            residual: None,
+            #[cfg(feature = "halfkp64")]
+            contacts: None,
         })
     }
 
@@ -140,7 +150,15 @@ impl HalfKpModel {
         let black = self.accumulator_from_fixed(&black_features, Color::Black);
         let white = self.accumulator_from_fixed(&white_features, Color::White);
         let mut frames = Vec::with_capacity(128);
-        frames.push(HalfKpFrame { black, white });
+        frames.push(HalfKpFrame {
+            black,
+            white,
+            #[cfg(feature = "halfkp64")]
+            links: self
+                .contacts
+                .as_ref()
+                .map_or_else(super::contacts::State::empty, |m| m.rebuild(pos)),
+        });
         // Most cutoffs need no network evaluation. Delay the child update until
         // either an evaluation or a grandchild actually needs this position.
         let deferred_child = if defer_child {
@@ -256,6 +274,10 @@ impl HalfKpModel {
         }
         let parent = ctx.frames[ctx.ply];
         let mut child = parent;
+        #[cfg(feature = "halfkp64")]
+        if let Some(t) = &self.contacts {
+            child.links.apply(t, pending.mv, pos);
+        }
         Self::apply_move_to_accumulator(self, &mut child.black, &pending, pos);
         Self::apply_move_to_accumulator(self, &mut child.white, &pending, pos);
         ctx.ply += 1;
@@ -271,6 +293,10 @@ impl HalfKpModel {
             return;
         };
         let mut frame = deferred.frames[ply - 1];
+        #[cfg(feature = "halfkp64")]
+        if let Some(t) = &self.contacts {
+            frame.links.apply(t, pending.mv, position);
+        }
         self.apply_move_to_accumulator(&mut frame.black, &pending, position);
         self.apply_move_to_accumulator(&mut frame.white, &pending, position);
         if ply == deferred.frames.len() {
@@ -440,22 +466,34 @@ impl HalfKpModel {
                 let hidden = unsafe {
                     super::kernels::clipped_readout_avx2(&own.hidden, &other.hidden, &self.out_w)
                 };
-                return (hidden
-                    + self.out_b
-                    + own.material / 1000.0 * self.out_w[HALFKP_HIDDEN * 2])
-                    * self.target_scale;
+                let base =
+                    (hidden + self.out_b + own.material / 1000.0 * self.out_w[HALFKP_HIDDEN * 2])
+                        * self.target_scale;
+                return self.with_residual(base, own, other);
             }
             let _ = vectorized;
             self.evaluate_accumulators(pos, black, white)
+        };
+        let combine = |frame: &HalfKpFrame| {
+            let raw = evaluate(&frame.black, &frame.white);
+            #[cfg(feature = "halfkp64")]
+            if vectorized
+                && self.use_avx2
+                && cfg!(target_arch = "x86_64")
+                && self.contacts.is_some()
+            {
+                return raw + frame.links.score(pos.side_to_move());
+            }
+            raw
         };
         if let Some(deferred) = &ctx.deferred_child {
             let mut deferred = deferred.borrow_mut();
             self.materialize_deferred(&mut deferred, ctx.ply, pos);
             let frame = &deferred.frames[ctx.ply];
-            return evaluate(&frame.black, &frame.white);
+            return combine(frame);
         }
         let frame = &ctx.frames[ctx.ply];
-        evaluate(&frame.black, &frame.white)
+        combine(frame)
     }
 
     pub fn update_accumulator_from_positions(
@@ -528,7 +566,26 @@ impl HalfKpModel {
             score += nstm.hidden[h].clamp(0.0, 1.0) * self.out_w[HALFKP_HIDDEN + h];
         }
         score += (stm.material / 1000.0) * self.out_w[HALFKP_HIDDEN * 2];
-        score * self.target_scale
+        let base = self.with_residual(score * self.target_scale, stm, nstm);
+        #[cfg(feature = "halfkp64")]
+        if let Some(m) = &self.contacts {
+            return base + m.rebuild(pos).score(pos.side_to_move());
+        }
+        base
+    }
+
+    #[inline]
+    fn with_residual(
+        &self,
+        base: f32,
+        _own: &HalfKpAccumulator,
+        _other: &HalfKpAccumulator,
+    ) -> f32 {
+        #[cfg(feature = "halfkp64")]
+        if let Some(net) = &self.residual {
+            return base + self.target_scale * net.correction(&_own.hidden, &_other.hidden);
+        }
+        base
     }
 
     pub fn predict_from_position(&self, pos: &Position) -> f32 {

@@ -1,3 +1,5 @@
+use super::contacts::Pairs;
+use super::residual::Residual;
 use super::{HalfKpFlatModel, HalfKpModel, HalfKpSearchContext};
 use anyhow::{ensure, Result};
 use shogi_core::{Move, PieceKind};
@@ -41,17 +43,36 @@ impl HalfKpCaptureWeights {
                 );
                 None
             }
-            16 => {
+            // Version 18 keeps both original models intact and appends
+            // two 128→32→16→1 corrections, normal first, then midgame.
+            16 | 18 | 19 => {
+                let extra = if version == 19 {
+                    2 * Residual::BYTES + 2 * Pairs::BYTES
+                } else if version == 18 {
+                    2 * Residual::BYTES
+                } else {
+                    0
+                };
                 let first_ply = u16::from(bytes[17]);
                 let last_ply = u16::from(bytes[18]);
                 ensure!(
-                    bytes.len() == native_end + size
-                        && bytes[19..Self::HEADER_LEN] == [0; 5]
+                    bytes.len() == native_end + size + extra
+                        && (version == 19 || bytes[19] == 0)
+                        && bytes[20..Self::HEADER_LEN] == [0; 4]
                         && first_ply != 0
                         && last_ply.saturating_sub(first_ply) >= 12,
                     "invalid midgame HalfKP header or weight length"
                 );
-                let mut weights = HalfKpModel::from_bytes(&bytes[native_end..])?;
+                let end = native_end + size;
+                let mut weights = HalfKpModel::from_bytes(&bytes[native_end..end])?;
+                if version >= 18 {
+                    let tail = end + 2 * Residual::BYTES;
+                    weights.residual = Some(Residual::decode(&bytes[end + Residual::BYTES..tail])?);
+                    if version == 19 {
+                        weights.contacts =
+                            Some(Pairs::decode(&bytes[tail + Pairs::BYTES..], bytes[19])?);
+                    }
+                }
                 weights.row_major_avx2 = true;
                 Some(MidgameModel {
                     first_ply,
@@ -71,6 +92,17 @@ impl HalfKpCaptureWeights {
         let last_drop_check_ply = bytes[16];
         ensure!(last_drop_check_ply <= 7, "invalid checking drop limit");
         let mut model = HalfKpModel::from_bytes(&bytes[Self::HEADER_LEN..native_end])?;
+        if version >= 18 {
+            let end = native_end + size;
+            model.residual = Some(Residual::decode(&bytes[end..end + Residual::BYTES])?);
+        }
+        if version == 19 {
+            let start = native_end + size + 2 * Residual::BYTES;
+            model.contacts = Some(Pairs::decode(
+                &bytes[start..start + Pairs::BYTES],
+                bytes[19],
+            )?);
+        }
         model.row_major_avx2 = true;
         Ok(Self {
             model,

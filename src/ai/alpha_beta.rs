@@ -18,6 +18,59 @@ struct SelectiveChild {
     child_precomputed_moves: Option<LegalMoves>,
 }
 
+// Use the learned preference only for allocating search depth, never
+// to score a position. The order from the hash table and histories is retained.
+#[derive(Default)]
+struct QuietPreferences {
+    protected: [Option<Move>; 3],
+    reduced: [Option<Move>; 16],
+}
+
+impl QuietPreferences {
+    // Keep the temporary list out of the recursive alpha-beta stack frames.
+    #[inline(never)]
+    fn collect(position: &Position, moves: &[(Move, i32, bool)]) -> Self {
+        static PARAMS: &[u8; 44000] = include_bytes!("quiet.bin");
+        let mut values = ArrayVec::<(Move, i16), 593>::new();
+        let mut maximum = i16::MIN;
+        for &(mv, _, check) in moves {
+            if check
+                || position.piece_at(mv.to()).is_some()
+                || matches!(mv, Move::Normal { promote: true, .. })
+            {
+                continue;
+            }
+            // Each of the 15 terms is a signed byte in units of 1/32 logit.
+            let value = position
+                .quiet_patterns(mv)
+                .iter()
+                .map(|&i| i16::from(PARAMS[usize::from(i)] as i8))
+                .sum();
+            maximum = maximum.max(value);
+            values.push((mv, value));
+        }
+        let mut result = Self::default();
+        let mut strong = result.protected.iter_mut();
+        let mut weak = result.reduced.iter_mut();
+        for (mv, value) in values {
+            match maximum - value {
+                0..=24 => {
+                    if let Some(slot) = strong.next() {
+                        *slot = Some(mv)
+                    }
+                }
+                116.. => {
+                    if let Some(slot) = weak.next() {
+                        *slot = Some(mv)
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
 impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
     /// Runs one direct alpha-beta query with a deterministic total-node cap.
     ///
@@ -356,6 +409,8 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
             tt_best_move,
         };
         let sorted_moves = self.order_node_moves(position, &moves, &ordering);
+        let preferences = (self.selective_search && !in_check && !self.null_search && depth >= 3)
+            .then(|| QuietPreferences::collect(position, &sorted_moves));
         let extend = if let Some(entry) = singular {
             self.table_move_is_singular(position, &sorted_moves, entry, depth, ply_from_root)?
         } else {
@@ -384,6 +439,15 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                     .killer_moves
                     .get(killer_index)
                     .is_some_and(|killers| killers.contains(&Some(mv)));
+            let promising = quiet
+                && preferences
+                    .as_ref()
+                    .is_some_and(|p| p.protected.contains(&Some(mv)));
+            let unlikely = quiet
+                && hist < 1800
+                && preferences
+                    .as_ref()
+                    .is_some_and(|p| p.reduced.contains(&Some(mv)));
             // Narrow-window nodes only. Keep at least one move and
             // preserve table moves, killers, checks and possible escapes.
             let tactical = position.piece_at(mv.to()).is_some()
@@ -395,6 +459,7 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                 && best_score > -SELECTIVE_SCORE_LIMIT
             {
                 if quiet
+                    && !promising
                     && depth <= 6
                     && (pruning_index >= 2 + usize::from(depth).pow(2)
                         || static_score.unwrap() + 100.0 + 80.0 * f32::from(depth) < alpha)
@@ -462,10 +527,12 @@ impl<E: Evaluator, const HISTORY_CAPACITY: usize> ShogiAI<E, HISTORY_CAPACITY> {
                             SelectiveChild {
                                 depth,
                                 child_depth,
-                                quiet: quiet && !protected && hist < 3200,
+                                quiet: quiet && !protected && hist < 3200 && !promising,
                                 capture_reduction,
                                 index: if quiet {
-                                    if hist < -1000 {
+                                    if unlikely {
+                                        index.max(11)
+                                    } else if hist < -1000 {
                                         index.max(5)
                                     } else {
                                         index.min(pruning_index + 3)

@@ -3,12 +3,16 @@
 mod capture_policy;
 mod codec;
 mod constants;
+#[cfg(feature = "halfkp64")]
+mod contacts;
 mod debug;
 mod evaluator;
 mod facade;
 mod features;
 mod halfkp;
 mod kernels;
+#[cfg(feature = "halfkp64")]
+mod residual;
 mod sparse;
 mod tiny_nnue;
 
@@ -315,6 +319,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "halfkp64")]
+    #[test]
+    fn residual_is_added_once_and_tracks_the_root_model() {
+        use super::residual::Residual;
+        let mut bytes = vec![0u8; 24];
+        bytes[..8].copy_from_slice(b"HKPTAC01");
+        bytes[8..10].copy_from_slice(&18u16.to_le_bytes());
+        bytes[17..19].copy_from_slice(&[56, 120]);
+        let header = HalfKpHeader::current(1000.).unwrap().encode().unwrap();
+        for bias in [0.25f32, -0.5] {
+            let end = bytes.len() + HalfKpFlatModel::encoded_len().unwrap();
+            bytes.extend_from_slice(&header);
+            bytes.resize(end - 4, 0);
+            bytes.extend_from_slice(&bias.to_le_bytes());
+        }
+        for bias in [-0.125f32, 0.25] {
+            bytes.resize(bytes.len() + Residual::BYTES - 4, 0);
+            bytes.extend_from_slice(&bias.to_le_bytes());
+        }
+        let file = write_test_bytes("residual", &bytes);
+        let engine = EngineEvaluator::new(&file, 0.).unwrap();
+        for (ply, side, before, after) in [(55, "b", 125., -250.), (120, "w", -250., 125.)] {
+            let sfen = format!("4k4/9/9/9/9/9/9/9/4K4 {side} - {ply}");
+            let (mut pos, _) = crate::utils::position_and_history_from_sfen_or_usi(&sfen).unwrap();
+            let mut ctx = engine.begin_context(&pos).unwrap();
+            let mv = pos.legal_moves()[0];
+            assert_eq!(engine.evaluate(&pos), before);
+            engine.prepare_context_move(&mut ctx, &pos, mv);
+            pos.do_move(mv);
+            engine.commit_context_move(&mut ctx, &pos);
+            assert_eq!(engine.evaluate_context(&pos, &ctx), Some(before));
+            assert_eq!(engine.evaluate(&pos), after);
+            pos.undo_move(mv);
+            engine.undo_context_move(&mut ctx);
+            assert_eq!(engine.evaluate_context(&pos, &ctx), Some(before));
+        }
+        let file_io = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        file_io.set_len((bytes.len() - 1) as u64).unwrap();
+        assert!(EngineEvaluator::new(&file, 0.).is_err());
+        drop(file_io);
+        std::fs::remove_file(file).unwrap();
+    }
+
     #[test]
     fn halfkp_accumulator_feature_delta_matches_refresh() {
         let position = shogi_lib::Position::default();
@@ -334,6 +381,10 @@ mod tests {
             out_b: 0.0,
             use_avx2: false,
             row_major_avx2: false,
+            #[cfg(feature = "halfkp64")]
+            residual: None,
+            #[cfg(feature = "halfkp64")]
+            contacts: None,
         };
         for perspective in [Color::Black, Color::White] {
             let mut delta = model
@@ -364,6 +415,10 @@ mod tests {
             out_b: 0.0,
             use_avx2: false,
             row_major_avx2: false,
+            #[cfg(feature = "halfkp64")]
+            residual: None,
+            #[cfg(feature = "halfkp64")]
+            contacts: None,
         };
         let mut ctx = model.begin_search_context(&position).unwrap();
         model.prepare_search_context(&mut ctx, &position, mv);
@@ -411,6 +466,10 @@ mod tests {
             out_b: -0.25,
             use_avx2: false,
             row_major_avx2: false,
+            #[cfg(feature = "halfkp64")]
+            residual: None,
+            #[cfg(feature = "halfkp64")]
+            contacts: None,
         };
         let mut avx2 = portable.clone();
         avx2.use_avx2 = true;
