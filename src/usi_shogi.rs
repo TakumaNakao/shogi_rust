@@ -67,7 +67,7 @@ struct UsiSearchObserver {
 fn usi_statistics(elapsed: Duration, nodes: u64, hashfull: u16) -> String {
     let ms = elapsed.as_millis();
     let nps = u128::from(nodes) * 1000 / ms.max(1);
-    format!("time {ms} nodes {nodes} nps {nps} hashfull {hashfull}")
+    format!("nodes {nodes} nps {nps} hashfull {hashfull}")
 }
 
 impl SearchObserver for UsiSearchObserver {
@@ -83,8 +83,13 @@ impl SearchObserver for UsiSearchObserver {
             Some(plies) => format!("mate {plies}"),
             None => format!("cp {}", usi_display_score_cp(info.root_score)),
         };
+        // ShogiHome adds a history row for `time`, so send it only with the PV.
+        let ms = info.elapsed.as_millis();
         let stats = usi_statistics(info.elapsed, info.stats.nodes, info.hashfull);
-        println!("info depth {} score {score} {stats} pv {pv}", info.depth);
+        println!(
+            "info depth {} score {score} time {ms} {stats} pv {pv}",
+            info.depth
+        );
         self.last_info_nodes
             .store(info.stats.nodes, Ordering::Relaxed);
         let _ = io::stdout().flush();
@@ -700,11 +705,19 @@ mod tests {
     }
 
     #[test]
-    fn statistics_and_time_limits_handle_short_intervals() {
+    fn progress_statistics_update_nps_without_a_time_field() {
         assert_eq!(
             usi_statistics(Duration::ZERO, 12, 39),
-            "time 0 nodes 12 nps 12000 hashfull 39"
+            "nodes 12 nps 12000 hashfull 39"
         );
+        assert_eq!(
+            usi_statistics(Duration::from_millis(2500), 10_000, 123),
+            "nodes 10000 nps 4000 hashfull 123"
+        );
+    }
+
+    #[test]
+    fn time_limits_handle_short_intervals() {
         let mut engine = UsiEngine::new();
         let limits = engine.parse_go_limits(&[
             "go", "nodes", "2345", "btime", "3000", "binc", "500", "winc", "2000",

@@ -6,14 +6,14 @@ Rust製のUSI将棋エンジンと、評価関数・教師dataを構築する学
 
 ## ShogiHomeで使う
 
-1. [Releases](https://github.com/TakumaNakao/shogi_rust/releases)から、OSに合うエンジンと同じバージョンの重み（`.binary`）をダウンロードします。
-2. ShogiHomeの「エンジン設定」で、Linuxでは `usi_engine_v2.8.1`、Windowsでは `usi_engine_v2.8.1.exe` を登録します。
-3. `EvalFile` に `policy_weights_halfkp64_tactical_v2.8.1.binary` の絶対パスを指定します。
+1. [Releases](https://github.com/TakumaNakao/shogi_rust/releases)から、OSに合うエンジンと重み（`.binary`）をダウンロードします。
+2. ShogiHomeの「エンジン設定」で、Linuxでは `usi_engine_v2.8.2`、Windowsでは `usi_engine_v2.8.2.exe` を登録します。
+3. `EvalFile` に `policy_weights_halfkp64_tactical_v2.8.2.binary` の絶対パスを指定します。
 4. 持将棋のルールを使う場合は、`EnteringKingRule` を対局設定に合わせます。既定では宣言しません。
 
 詳しくは[USIの設定と読み筋](docs/usi_shogi.md)を参照してください。
 
-v2.8.1の重みは新しい形式（HalfKP-64、形式19）です。v2.8.0以前のエンジンでは読み込めないため、エンジンと重みを一緒に更新してください。
+v2.8.2の重みはv2.8.1と同一（HalfKP-64、形式19）です。v2.8.1からの更新ではエンジンだけを差し替え、既存の `EvalFile` をそのまま使えます。v2.8.0以前からの更新では、エンジンと重みを一緒に更新してください。
 
 ## Build
 

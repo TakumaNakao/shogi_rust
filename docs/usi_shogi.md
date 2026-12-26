@@ -27,7 +27,7 @@ ShogiHome v1.30.0 のローカル対局では、対局ダイアログで持将�
 - `nodes` は静止探索を含む探索ノード数、`nps` は開始からの平均ノード数毎秒です。１ミリ秒未満は計算上１ミリ秒とします。並列時は補助スレッドも約1,024ノードごとに進捗を共有し、終了時に集計します。
 - `hashfull` は主置換表の使用済み枠の割合を千分率で表します。500 は50%です。静止探索用の表や評価キャッシュは含みません。ShogiHome v1.30.0 は値が０の間、ハッシュ欄を「---」と表示します。ハッシュ容量は実装内で決まり、`USI_Hash` による変更には対応していません。
 - `score mate` は探索で得た詰みまでの手数です。負値は自分が詰まされる側を表します。静止探索の手順はすべて保存していないため、読み筋が詰み手数より短い場合があります。
-- 深さの更新が１秒以上途切れると、経過時間とノード数、NPS、置換表使用率を途中報告します。探索が短い場合は反復完了時のみ報告します。
+- 深さの更新が１秒以上途切れると、`nodes`、`nps`、`hashfull` のみを途中報告します。ShogiHome の読み筋履歴に空行が入るのを防ぐため、経過時間（`time`）は読み筋（`pv`）と一緒に送ります。
 
 ## コマンドと確認方法
 
@@ -35,7 +35,7 @@ ShogiHome v1.30.0 のローカル対局では、対局ダイアログで持将�
 
 ```text
 usi
-setoption name EvalFile value /path/to/policy_weights_halfkp64_tactical_v2.8.1.binary
+setoption name EvalFile value /path/to/policy_weights_halfkp64_tactical_v2.8.2.binary
 setoption name EnteringKingRule value CSARule27
 setoption name Threads value 1
 isready
@@ -51,3 +51,4 @@ go depth 10
 - [将棋所の USI プロトコル](https://shogidokoro2.stars.ne.jp/usi.html)
 - [ShogiHome の対局設定](https://github.com/sunfish-shogi/shogihome/blob/v1.30.0/src/renderer/view/dialog/GameDialog.vue#L230-L235) と [エンジン設定の送信](https://github.com/sunfish-shogi/shogihome/blob/v1.30.0/src/background/usi/engine.ts#L748-L756)
 - [ShogiHome の宣言判定](https://github.com/sunfish-shogi/shogihome/blob/v1.30.0/src/renderer/game/game.ts#L436-L469) と [tsshogi の点数計算](https://github.com/sunfish-shogi/tsshogi/blob/d164645f1980270112219a2a470ff3a145c7d9f8/src/position.ts#L847-L936)
+- [ShogiHome の読み筋履歴と統計表示の更新処理](https://github.com/sunfish-shogi/shogihome/blob/v1.30.0/src/renderer/store/usi.ts#L109-L169)
